@@ -264,6 +264,57 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
   ```
 
 
+- <a id="chunked-files"></a>**SPZ_NIANTIC_chunk_index** (`0x4E530003`) — The index of a chunked file: a version 4 file whose points are grouped into chunks that can each be read on their own, with HTTP range requests, from one `.spz`. Implemented in `extensions/cc/chunk-index-niantic.h` and `chunk-index-niantic.cc`; `chunk-layout.h` orders a cloud's points into chunks.
+
+  In a chunked file every core stream is one zstd frame per chunk, in chunk order, and a chunk is a run of consecutive points. A zstd decoder given a whole stream returns its frames' contents joined, so every version 4 reader, including builds without extension support, loads the file as an ordinary one. A reader that knows the index reads the header, the extension zone and the TOC (one read of the file's first bytes), then fetches only the frames of the chunks it wants: one byte range per stream, and one range per stream for any run of neighbouring chunks.
+
+  The record describes the file's layout, not the cloud, so it is not in a cloud's `extensions`: `saveSpzChunked` writes it, `loadSpzChunkIndex` reads it, and saving a loaded cloud with `saveSpz` writes a plain file without it.
+
+  **Payload** (little-endian):
+
+  ```
+  u8  version = 1
+  u8  numStreams                   // the header's
+  u16 entryBytes                   // >= 36 + 4 * numStreams
+  u32 chunkCount
+  u32 rootCount                    // the first rootCount chunks are roots
+  u32 reserved = 0
+  u64 extraOffset                  // where replace chunks start, from the start of the last core
+                                   // stream's data; 0 if there are none
+  chunkCount x {                   // entryBytes each
+    u32 count                      // points in the chunk
+    i24 min[3], i24 max[3]         // box of its centers, in the positions stream's fixed-point units
+    u8  flags                      // bit 0: REPLACE
+    u8  reserved = 0
+    f32 error                      // scene units of detail the chunk leaves out; 0 at full detail
+    u32 firstChild, u32 childCount // children are consecutive entries after their parent
+    u32 size[numStreams]           // compressed bytes of its zstd frame in each core stream
+  }
+  ```
+
+  Frame offsets are not stored: a chunk's frame in a stream starts where the previous core chunk's ends, the first one at the stream's start. The boxes are exact, and convert between coordinate systems as positions do.
+
+  A flat file, which is what this library writes, has every chunk a root with no children, `error` 0 and all the file's points at full detail: a spatial division of the cloud and nothing else. The hierarchy fields let a file also carry coarser levels. A parent without `REPLACE` holds some of its region's points in the core streams and its children add the rest. A parent with `REPLACE` holds merged points that stand in for its children's; it is not part of the core streams, and is stored from `extraOffset` on as one zstd skippable frame (magic `0x184D2A54`) holding its frame for each stream back to back, where readers that don't know the index never see it and so draw every point once. Its bytes count in the last stream's `compressedSize`, as extension frames do, and extension frames follow the replace chunks.
+
+  Readers MUST ignore the index and load the file whole when:
+  - `version` is not 1, `numStreams` differs from the header's, or `entryBytes` is too small;
+  - the counts of the chunks without `REPLACE` don't add up to `numPoints`;
+  - for any stream, the sizes of those chunks don't add up to the stream's `compressedSize` (for the last stream: exceed it).
+
+  That also covers a file whose streams a tool rewrote while keeping the record. Readers MUST skip the bytes of an entry past the fields they know, and bytes after the last entry.
+
+  Writers MUST record the decompressed size in every chunk's zstd frame header. Chunks of 65,536 points keep the index small (60 bytes per chunk at six streams, about 92 KB per 100 million points) and cost under 1% in file size against single-frame streams of the same point order.
+
+  ```cpp
+  spz::PackedGaussians packed = spz::loadSpzPacked(data, size, options);   // options.customAttributes = std::nullopt
+  std::vector<int32_t> counts = spz::orderSpatially(&packed, 65536);         // k-d split of the centers
+  spz::saveSpzChunked(packed, counts, "chunked.spz");                        // packed bytes are kept as they are
+
+  auto index = spz::loadSpzChunkIndex(prefix, prefixSize);                   // header + zone + TOC is enough
+  ```
+
+  `spz.chunk_spz(data, chunk_points=65536)` does the rewrite in Python, and the `spz_chunk <input.spz> <output.spz> [points per chunk]` tool from the command line. `orderSpatially` refuses clouds that carry per-point extension data (custom attributes), which reordering would detach from their points. The library doesn't write or read coarser levels yet.
+
 - **SPZ_ADOBE_safe_orbit_camera** (`0xADBE0002`) — Camera orbit limits (elevation min/max, radius min) for restricting the view. Implemented in `extensions/cc/safe-orbit-camera-adobe.h` and `safe-orbit-camera-adobe.cc`. See the main [README](../README.md) for attributes and defaults.
 
 - **SPZ_ADOBE_coordinate_system** (`0xADBE0003`) — Records the coordinate system in which the Gaussian data is physically stored in the file. Implemented in `extensions/cc/coordinate-system-adobe.h` and `coordinate-system-adobe.cc`.

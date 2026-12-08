@@ -33,6 +33,7 @@ SOFTWARE.
 
 #include "splat-types.h"
 #ifdef SPZ_BUILD_EXTENSIONS
+#include "chunk-index-niantic.h"
 #include "splat-extensions.h"
 #endif
 
@@ -182,6 +183,23 @@ PackedGaussians loadSpzPacked(const uint8_t *data, size_t size, const UnpackOpti
 // Saves Gaussian splat in packed format to a file
 bool saveSpz(
   const GaussianCloud &gaussians, const PackOptions &options, const std::string &filename);
+
+#ifdef SPZ_BUILD_EXTENSIONS
+// Saves a version 4 cloud as a chunked file, without repacking it: chunk i is the next
+// chunkCounts[i] points, each core stream is one zstd frame per chunk, and an
+// SPZ_NIANTIC_chunk_index record lists the chunks' boxes and frames. Every version 4 reader loads
+// the file as an ordinary one. The counts must be positive and sum to packed.numPoints; see
+// orderSpatially (chunk-layout.h) to make the chunks compact regions of space first.
+bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
+                    std::vector<uint8_t> *output);
+bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
+                    const std::string &filename);
+
+// Reads the chunk index of a version 4 file from its first bytes: data must hold the header, the
+// extension zone and the TOC, and need not hold the streams. Returns std::nullopt if the file
+// isn't chunked, or (after logging) if its index doesn't match its streams; load it whole then.
+std::optional<SpzChunkIndex> loadSpzChunkIndex(const uint8_t *data, size_t size);
+#endif
 
 // Loads Gaussian splat from a file in packed format
 GaussianCloud loadSpz(const std::string &filename, const UnpackOptions &o);

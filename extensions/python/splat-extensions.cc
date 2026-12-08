@@ -19,6 +19,7 @@
 #include "extensions/cc/coordinate-system-adobe.h"
 #include "extensions/cc/georeference-niantic.h"
 #include "extensions/cc/custom-attribute-niantic.h"
+#include "extensions/cc/chunk-layout.h"
 #include "extensions/python/splat-extensions.h"
 
 namespace nb = nanobind;
@@ -150,6 +151,23 @@ void register_extensions(nb::module_& m) {
           "replace SPATIAL attributes with converted copies, so look it up again after converting.");
     m.def("is_known_ply_extension_element", &spz::isKnownPlyExtensionElement, nb::arg("element_name"),
           "Returns True if the PLY extra element name is handled by an extension.");
+    m.def("chunk_spz",
+          [](const nb::bytes& data, int32_t chunk_points) {
+              spz::UnpackOptions options;
+              options.customAttributes = std::nullopt;
+              spz::PackedGaussians packed = spz::loadSpzPacked(
+                  reinterpret_cast<const uint8_t*>(data.c_str()), data.size(), options);
+              const std::vector<int32_t> counts = spz::orderSpatially(&packed, chunk_points);
+              std::vector<uint8_t> output;
+              if (counts.empty() || !spz::saveSpzChunked(packed, counts, &output)) {
+                  throw std::runtime_error("Failed to rewrite the SPZ bytes as a chunked file");
+              }
+              return nb::bytes(reinterpret_cast<const char*>(output.data()), output.size());
+          },
+          nb::arg("data"), nb::arg("chunk_points") = 65536,
+          "Rewrites version 4 SPZ bytes as a chunked file: the same packed points, reordered into "
+          "compact regions of space of chunk_points points, each core stream one zstd frame per "
+          "chunk, with an SPZ_NIANTIC_chunk_index record. Every version 4 reader loads the result.");
 }
 
 // Register extension-related properties for GaussianCloud

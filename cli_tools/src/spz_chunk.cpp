@@ -1,0 +1,45 @@
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+#include "cc/load-spz.h"
+#include "chunk-layout.h"
+
+// Rewrites a version 4 .spz as a chunked file: the same packed points, reordered into compact
+// regions of space, each core stream cut into one zstd frame per chunk.
+int main(int argc, char *argv[]) {
+    if (argc < 3) {
+        std::cerr << "Usage: spz_chunk <input.spz> <output.spz> [points per chunk = 65536]" << std::endl;
+        return 1;
+    }
+    const int chunkPoints = argc > 3 ? std::atoi(argv[3]) : 65536;
+
+    spz::PackedGaussians packed;
+    {
+        std::ifstream in(argv[1], std::ios::binary | std::ios::ate);
+        if (!in.good()) {
+            std::cerr << "Error: unable to open " << argv[1] << std::endl;
+            return 1;
+        }
+        std::vector<uint8_t> data(static_cast<size_t>(in.tellg()));
+        in.seekg(0, std::ios::beg);
+        in.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(data.size()));
+        // Every extension is loaded, so none is lost in the rewrite.
+        spz::UnpackOptions options;
+        options.customAttributes = std::nullopt;
+        packed = spz::loadSpzPacked(data.data(), data.size(), options);
+    }
+    if (packed.numPoints == 0) {
+        std::cerr << "Error: unable to load " << argv[1] << std::endl;
+        return 1;
+    }
+
+    const std::vector<int32_t> counts = spz::orderSpatially(&packed, chunkPoints);
+    if (counts.empty() || !spz::saveSpzChunked(packed, counts, argv[2])) {
+        std::cerr << "Error: unable to write " << argv[2] << std::endl;
+        return 1;
+    }
+    std::cout << "Wrote " << packed.numPoints << " points in " << counts.size() << " chunks" << std::endl;
+    return 0;
+}
