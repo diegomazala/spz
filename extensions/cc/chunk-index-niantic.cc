@@ -87,7 +87,8 @@ std::optional<SpzChunkIndex> parseChunkIndex(const uint8_t* payload, size_t size
     chunk.firstChild = readAt<uint32_t>(e + 28);
     chunk.childCount = readAt<uint32_t>(e + 32);
     if (chunk.childCount > 0 &&
-        (chunk.firstChild <= i || chunk.childCount > chunkCount - chunk.firstChild)) {
+        (chunk.firstChild <= i || chunk.firstChild >= chunkCount ||
+         chunk.childCount > chunkCount - chunk.firstChild)) {
       SpzLog("[SPZ ERROR] chunk index: chunk %zu's children don't follow it", i);
       return std::nullopt;
     }
@@ -100,6 +101,7 @@ std::optional<SpzChunkIndex> parseChunkIndex(const uint8_t* payload, size_t size
 
 std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
                                             const std::vector<int32_t>& counts,
+                                            const std::vector<uint8_t>& flags,
                                             const std::vector<std::vector<uint8_t>>& frames) {
   SpzChunkIndex index;
   index.numStreams = static_cast<uint8_t>(frames.size() / counts.size());
@@ -109,6 +111,7 @@ std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
   for (size_t c = 0; c < counts.size(); c++) {
     SpzChunk& chunk = index.chunks[c];
     chunk.count = static_cast<uint32_t>(counts[c]);
+    chunk.flags = flags.empty() ? 0 : flags[c];
     for (int axis = 0; axis < 3; axis++) {
       chunk.min[axis] = chunk.max[axis] = packedCoordinate(positions, first, axis);
       for (size_t i = first + 1; i < first + chunk.count; i++) {

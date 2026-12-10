@@ -61,6 +61,9 @@ struct SpzChunkIndex {
   // The chunk's points stand in for its children's: it is stored outside the core streams, from
   // extraOffset on, where readers that don't know the index never see it.
   static constexpr uint8_t kFlagReplace = 1 << 0;
+  // The chunk gathers points that lie apart from the rest of the scene, moved out of the other
+  // chunks so that their boxes stay tight. A reader can frame the scene without it and read it last.
+  static constexpr uint8_t kFlagStragglers = 1 << 1;
 
   uint8_t numStreams = 0;
   // The first rootCount chunks are roots. In a flat file every chunk is one.
@@ -78,11 +81,13 @@ inline int32_t packedCoordinate(const uint8_t* positions, size_t i, int axis) {
 }
 
 // Returns the index of a flat file (no hierarchy): chunk c holds the next counts[c] points of
-// positions. frames holds every core stream's compressed frames, stream after stream, one per chunk.
-// Returns std::nullopt (after logging) if a frame's size doesn't fit the index's 32 bits.
-// Precondition: frames.size() is a non-zero multiple of counts.size().
+// positions and carries flags[c] (no flags if empty). frames holds every core stream's compressed
+// frames, stream after stream, one per chunk. Returns std::nullopt (after logging) if a frame's
+// size doesn't fit the index's 32 bits. Precondition: frames.size() is a non-zero multiple of
+// counts.size(), and flags is empty or as long as counts.
 std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
                                             const std::vector<int32_t>& counts,
+                                            const std::vector<uint8_t>& flags,
                                             const std::vector<std::vector<uint8_t>>& frames);
 
 // Returns the whole extension record (type, byteLength, payload) for index.

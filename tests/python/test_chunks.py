@@ -193,11 +193,131 @@ def test_bytes_that_are_not_spz_are_refused(data):
         spz.chunk_spz(data, 100)
 
 
-def test_legacy_gzip_files_are_refused():
+def test_version_3_files_become_chunked_version_4_files():
+    plain = _save(_make_cloud(300), version=3)
+    chunked = spz.chunk_spz(plain, 100)
+    assert HEADER.unpack_from(chunked)[1] == 4
+    assert len(spz.load_chunk_index(chunked)["chunks"]) == 3
+    np.testing.assert_array_equal(_rows(spz.load_spz_from_buffer(chunked)),
+                                  _rows(spz.load_spz_from_buffer(plain)))
+
+
+def test_version_2_files_are_refused():
     with pytest.raises(RuntimeError):
-        spz.chunk_spz(_save(_make_cloud(300), version=3), 100)
+        spz.chunk_spz(_save(_make_cloud(300), version=2), 100)
 
 
 def test_chunk_size_must_be_positive():
     with pytest.raises(RuntimeError):
         spz.chunk_spz(_save(_make_cloud(300)), 0)
+
+
+def _with_index_bytes(data, offset, value):
+    """data with value written at offset bytes into the chunk index's payload."""
+    return data[:40 + offset] + value + data[40 + offset + len(value):]
+
+
+def test_library_reads_the_index_the_spec_describes():
+    data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
+    index = spz.load_chunk_index(data)
+    expected = _index(_parse(data))
+    assert {k: index[k] for k in ("num_streams", "root_count", "extra_offset")} == \
+        {k: expected[k] for k in ("num_streams", "root_count", "extra_offset")}
+    assert [{**c, "sizes": tuple(c["sizes"])} for c in index["chunks"]] == expected["chunks"]
+
+
+def test_index_is_read_from_the_start_of_the_file_alone():
+    data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
+    head = _parse(data)["starts"][0]
+    assert spz.load_chunk_index(data[:head]) == spz.load_chunk_index(data)
+    assert spz.load_chunk_index(data[:head - 1]) is None
+
+
+def test_files_without_an_index_have_none():
+    assert spz.load_chunk_index(_save(_make_cloud(300))) is None
+    assert spz.load_chunk_index(_save(_make_cloud(300), version=3)) is None
+    assert spz.load_chunk_index(b"") is None
+
+
+@pytest.mark.parametrize("offset, value", [
+    (0, b"\x02"),                         # a version this reader doesn't know
+    (1, b"\x05"),                         # stream count that isn't the header's
+    (2, struct.pack("<H", 59)),           # entries too short for their fields
+    (8, struct.pack("<I", 12)),           # more roots than chunks
+    (24, struct.pack("<I", 99)),          # counts that don't sum to the file's points
+    (24 + 36, struct.pack("<I", 1)),      # sizes that don't sum to the stream's bytes
+    (24 + 28, struct.pack("<II", 0, 1)),  # children that don't follow their parent
+    (24 + 28, struct.pack("<II", 11, 1)),  # children past the last chunk
+    (24 + 28, struct.pack("<II", 2**32 - 1, 2)),
+])
+def test_an_index_that_does_not_describe_the_file_is_ignored(offset, value):
+    data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
+    assert len(spz.load_chunk_index(data)["chunks"]) == 11
+    damaged = _with_index_bytes(data, offset, value)
+    assert spz.load_chunk_index(damaged) is None
+    # The index is only a description: the points still load.
+    np.testing.assert_array_equal(_rows(spz.load_spz_from_buffer(damaged)),
+                                  _rows(spz.load_spz_from_buffer(data)))
+
+
+def test_longer_entries_and_trailing_bytes_are_skipped():
+    data = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    info = _parse(data)
+    payload = info["records"][0][1]
+    entries = [payload[24 + 60 * i:24 + 60 * (i + 1)] + b"\xaa" * 4 for i in range(3)]
+    grown = payload[:2] + struct.pack("<H", 64) + payload[4:24] + b"".join(entries) + b"\xbb" * 5
+    record = struct.pack("<II", CHUNK_INDEX_TYPE, len(grown)) + grown
+    toc_offset = 32 + len(record)
+    rewritten = data[:16] + struct.pack("<I", toc_offset) + data[20:32] + record + data[40 + len(payload):]
+    assert spz.load_chunk_index(rewritten) == spz.load_chunk_index(data)
+
+
+def _point_rows(data):
+    cloud = spz.load_spz_from_buffer(data)
+    return np.hstack([np.asarray(getattr(cloud, f)).reshape(cloud.num_points, -1) for f in FIELDS])
+
+
+def _sorted(rows):
+    return rows[np.lexsort(rows.T[::-1])]
+
+
+def test_a_callers_chunks_hold_the_points_it_names():
+    plain = _save(_make_cloud(1000))
+    order = np.random.default_rng(1).permutation(1000)
+    counts = [300, 50, 650]
+    chunked = spz.chunk_spz_as(plain, order.tolist(), counts, [0, 2, 0])
+
+    index = spz.load_chunk_index(chunked)
+    assert [c["count"] for c in index["chunks"]] == counts
+    assert [c["flags"] for c in index["chunks"]] == [0, 2, 0]
+    before, after = _point_rows(plain), _point_rows(chunked)
+    start = 0
+    for count in counts:
+        np.testing.assert_array_equal(_sorted(after[start:start + count]),
+                                      _sorted(before[order[start:start + count]]))
+        start += count
+
+
+def test_the_order_inside_a_chunk_is_the_librarys():
+    plain = _save(_make_cloud(1000))
+    order = np.arange(1000)
+    shuffled = np.concatenate([np.random.default_rng(2).permutation(order[:400]), order[400:][::-1]])
+    assert spz.chunk_spz_as(plain, order.tolist(), [400, 600]) == \
+        spz.chunk_spz_as(plain, shuffled.tolist(), [400, 600])
+    # chunk_spz puts its own chunks in the same order.
+    chunked = spz.chunk_spz(plain, 100)
+    assert spz.chunk_spz_as(chunked, order.tolist(), [100] * 10) == chunked
+
+
+@pytest.mark.parametrize("order, counts, flags", [
+    (list(range(299)), [100, 199], []),             # a point left out
+    ([0] + list(range(299)), [100, 200], []),       # a point named twice
+    (list(range(299)) + [300], [100, 200], []),     # a point that doesn't exist
+    (list(range(300)), [100, 100], []),             # chunks that don't hold every point
+    (list(range(300)), [300, 0], []),               # an empty chunk
+    (list(range(300)), [100, 200], [0]),            # flags for some chunks only
+    (list(range(300)), [100, 200], [1, 0]),         # a replace chunk, which only a hierarchy has
+])
+def test_chunks_that_do_not_fit_the_cloud_are_refused(order, counts, flags):
+    with pytest.raises(RuntimeError):
+        spz.chunk_spz_as(_save(_make_cloud(300)), order, counts, flags)

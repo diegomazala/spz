@@ -31,6 +31,8 @@ SOFTWARE.
 #include <cstring>
 #include <future>
 #include <numeric>
+#include <thread>
+#include <utility>
 
 namespace spz {
 namespace {
@@ -58,21 +60,13 @@ uint64_t mortonKey(const uint8_t* positions, uint32_t i) {
   return key;
 }
 
-// Orders the point indices in [begin, end) so that every run of chunkPoints of them, counted from
+// Arranges the point indices in [begin, end) so that every run of chunkPoints of them, counted from
 // begin, is one leaf of a k-d tree: each node is cut across its box's longest axis, at a multiple
-// of chunkPoints so that only the last run can be short.
+// of chunkPoints so that only the last run can be short. The order inside a run is left open.
 void split(const uint8_t* positions, uint32_t* begin, uint32_t* end, size_t chunkPoints,
            int depth) {
   const size_t count = static_cast<size_t>(end - begin);
-  if (count <= chunkPoints) {
-    // Neighbours in space end up neighbours in the streams, which compresses better.
-    std::sort(begin, end, [positions](uint32_t a, uint32_t b) {
-      const uint64_t ka = mortonKey(positions, a);
-      const uint64_t kb = mortonKey(positions, b);
-      return ka != kb ? ka < kb : a < b;
-    });
-    return;
-  }
+  if (count <= chunkPoints) return;
 
   int axis = 0;
   int32_t longest = -1;
@@ -122,34 +116,122 @@ void reorderRows(std::vector<uint8_t>* buffer, const std::vector<uint32_t>& orde
   }
   buffer->swap(reordered);
 }
-}  // namespace
 
-std::vector<int32_t> orderSpatially(PackedGaussians* packed, int32_t chunkPoints) {
-  if (packed->numPoints <= 0 || chunkPoints <= 0 || packed->usesFloat16()) {
-    SpzLog("[SPZ ERROR] orderSpatially: needs points in the version 2+ layout and a chunk size");
-    return {};
+// Sorts the point indices in [begin, end) along the Z-order curve.
+void sortInZOrder(const uint8_t* positions, uint32_t* begin, uint32_t* end) {
+  std::vector<std::pair<uint64_t, uint32_t>> keyed;
+  keyed.reserve(static_cast<size_t>(end - begin));
+  for (const uint32_t* i = begin; i < end; i++) {
+    keyed.emplace_back(mortonKey(positions, *i), *i);
   }
-  for (const auto& extension : packed->extensions) {
+  // Ties break on the index, so a file's layout is reproducible.
+  std::sort(keyed.begin(), keyed.end());
+  for (const auto& entry : keyed) {
+    *begin++ = entry.second;
+  }
+}
+
+bool canReorder(const PackedGaussians& packed, const char* caller) {
+  if (packed.numPoints <= 0 || packed.usesFloat16()) {
+    SpzLog("[SPZ ERROR] %s: needs points in the version 2+ layout", caller);
+    return false;
+  }
+  for (const auto& extension : packed.extensions) {
     if (dynamic_cast<const SpzFramedExtension*>(extension.get())) {
-      SpzLog("[SPZ ERROR] orderSpatially: extension 0x%08x holds per-point data, which reordering "
-             "would detach from its points", static_cast<unsigned>(extension->extensionType));
-      return {};
+      SpzLog("[SPZ ERROR] %s: extension 0x%08x holds per-point data, which reordering would detach "
+             "from its points", caller, static_cast<unsigned>(extension->extensionType));
+      return false;
     }
   }
+  return true;
+}
+}  // namespace
+
+bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
+                   const std::vector<int32_t>& chunkCounts) {
+  if (!canReorder(*packed, "orderInChunks")) return false;
+  const size_t numPoints = static_cast<size_t>(packed->numPoints);
+  size_t total = 0;
+  for (int32_t count : chunkCounts) {
+    total += static_cast<size_t>(std::max(count, 0));
+  }
+  std::vector<bool> seen(numPoints, false);
+  bool isPermutation = order.size() == numPoints;
+  for (size_t i = 0; isPermutation && i < numPoints; i++) {
+    isPermutation = order[i] < numPoints && !seen[order[i]];
+    if (isPermutation) seen[order[i]] = true;
+  }
+  if (!isPermutation || total != numPoints ||
+      std::any_of(chunkCounts.begin(), chunkCounts.end(), [](int32_t c) { return c <= 0; })) {
+    SpzLog("[SPZ ERROR] orderInChunks: order must hold each of the %zu points once, and the chunks "
+           "must hold at least one point each and all of them together", numPoints);
+    return false;
+  }
+
+  std::vector<uint32_t*> starts(chunkCounts.size() + 1, order.data());
+  for (size_t c = 0; c < chunkCounts.size(); c++) {
+    starts[c + 1] = starts[c] + chunkCounts[c];
+  }
+  const uint8_t* positions = packed->positions.data();
+  const auto sortChunks = [&starts, positions](size_t first, size_t last) {
+    for (size_t c = first; c < last; c++) {
+      sortInZOrder(positions, starts[c], starts[c + 1]);
+    }
+  };
+#if !defined(__EMSCRIPTEN__)  // no threads on WASM, as in zstd-batch.cc
+  const size_t threads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()),
+                                          chunkCounts.size());
+  std::vector<std::future<void>> pending;
+  for (size_t t = 1; t < threads; t++) {
+    pending.push_back(std::async(std::launch::async, sortChunks, chunkCounts.size() * t / threads,
+                                 chunkCounts.size() * (t + 1) / threads));
+  }
+  sortChunks(0, chunkCounts.size() / threads);
+  for (auto& task : pending) {
+    task.get();
+  }
+#else
+  sortChunks(0, chunkCounts.size());
+#endif
+
+  for (auto attr : kAllSplatAttributes) {
+    reorderRows(&packedBuffer(*packed, attr), order);
+  }
+  return true;
+}
+
+bool chunksAreInZOrder(const PackedGaussians& packed, const std::vector<int32_t>& chunkCounts) {
+  const uint8_t* positions = packed.positions.data();
+  uint32_t i = 0;
+  for (int32_t count : chunkCounts) {
+    uint64_t previous = 0;
+    for (const uint32_t end = i + static_cast<uint32_t>(count); i < end; i++) {
+      const uint64_t key = mortonKey(positions, i);
+      if (key < previous) return false;
+      previous = key;
+    }
+  }
+  return true;
+}
+
+std::vector<int32_t> orderSpatially(PackedGaussians* packed, int32_t chunkPoints) {
+  if (chunkPoints <= 0) {
+    SpzLog("[SPZ ERROR] orderSpatially: needs a chunk size");
+    return {};
+  }
+  if (!canReorder(*packed, "orderSpatially")) return {};
 
   const size_t numPoints = static_cast<size_t>(packed->numPoints);
   std::vector<uint32_t> order(numPoints);
   std::iota(order.begin(), order.end(), 0u);
   split(packed->positions.data(), order.data(), order.data() + numPoints,
         static_cast<size_t>(chunkPoints), 0);
-  for (auto attr : kAllSplatAttributes) {
-    reorderRows(&packedBuffer(*packed, attr), order);
-  }
 
   std::vector<int32_t> counts(numPoints / chunkPoints, chunkPoints);
   if (numPoints % chunkPoints != 0) {
     counts.push_back(static_cast<int32_t>(numPoints % chunkPoints));
   }
+  if (!orderInChunks(packed, std::move(order), counts)) return {};
   return counts;
 }
 

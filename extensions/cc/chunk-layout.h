@@ -39,6 +39,20 @@ namespace spz {
 // layout, or carrying per-point extension data, which would no longer match its points.
 std::vector<int32_t> orderSpatially(PackedGaussians* packed, int32_t chunkPoints);
 
+// Reorders packed's points into a caller's chunks, for saveSpzChunked: chunk c gets the next
+// chunkCounts[c] entries of order, which names each point once by its current index. Which points
+// a chunk holds and the order of the chunks are the caller's; inside a chunk the points are put in
+// Z-order, the order saveSpzChunked requires. Returns false (after logging) if order isn't a
+// permutation of the points, if the counts don't add up to them, or for a cloud orderSpatially
+// refuses.
+bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
+                   const std::vector<int32_t>& chunkCounts);
+
+// Whether the points of every chunk follow the Z-order curve through their centers (bit 0 of the
+// key from x), which keeps a chunk's neighbours in space close in memory and in the streams.
+// Precondition: the version 2+ layout, and chunkCounts adding up to packed's points.
+bool chunksAreInZOrder(const PackedGaussians& packed, const std::vector<int32_t>& chunkCounts);
+
 }  // namespace spz
 
 #endif  // SPZ_CHUNK_LAYOUT_H_

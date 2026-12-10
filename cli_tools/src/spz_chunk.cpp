@@ -6,7 +6,7 @@
 #include "cc/load-spz.h"
 #include "chunk-layout.h"
 
-// Rewrites a version 4 .spz as a chunked file: the same packed points, reordered into compact
+// Rewrites a version 3 or 4 .spz as a chunked version 4 file: the same packed points, reordered into compact
 // regions of space, each core stream cut into one zstd frame per chunk.
 int main(int argc, char *argv[]) {
     if (argc < 3) {

@@ -28,6 +28,7 @@ SOFTWARE.
 #include "splat-types.h"
 #include "zstd-batch.h"
 #ifdef SPZ_BUILD_EXTENSIONS
+#include "chunk-layout.h"
 #include "extension-frames.h"
 #include "splat-extensions.h"
 #endif
@@ -963,10 +964,12 @@ bool writeNgsp(const PackedGaussians &packed, uint32_t version, const std::strin
 }
 
 // Saves packed in the given format version. In a version 4 file, each core stream is one zstd
-// frame per entry of frameRows, holding that many points; an empty frameRows writes each stream as
-// a single frame. Precondition: frameRows is empty or sums to packed.numPoints.
+// frame per entry of frameRows, holding that many points, and frameFlags gives the chunk index's
+// flags for each; an empty frameRows writes each stream as a single frame. Precondition: frameRows
+// is empty or sums to packed.numPoints, and frameFlags is empty or as long as frameRows.
 bool savePacked(const PackedGaussians &packed, uint32_t version,
-                const std::vector<int32_t> &frameRows, std::vector<uint8_t> *out) {
+                const std::vector<int32_t> &frameRows, const std::vector<uint8_t> &frameFlags,
+                std::vector<uint8_t> *out) {
 #ifdef SPZ_BUILD_EXTENSIONS
   std::optional<ExtensionFrameEncoder> extensions =
     ExtensionFrameEncoder::plan(packed.extensions, packed.numPoints);
@@ -1022,7 +1025,7 @@ bool savePacked(const PackedGaussians &packed, uint32_t version,
   if (!frameRows.empty()) {
     // The index goes first, so a reader finds it at the start of the zone.
     const std::optional<SpzChunkIndex> index =
-      flatChunkIndex(packed.positions.data(), frameRows, compressed);
+      flatChunkIndex(packed.positions.data(), frameRows, frameFlags, compressed);
     if (!index) {
       return false;
     }
@@ -1054,12 +1057,12 @@ bool saveSpz(const GaussianCloud &g, const PackOptions &o, std::vector<uint8_t> 
   if (g.numPoints > 0 && packed.numPoints == 0) {
     return false;
   }
-  return savePacked(packed, o.version, {}, out);
+  return savePacked(packed, o.version, {}, {}, out);
 }
 
 #ifdef SPZ_BUILD_EXTENSIONS
 bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
-                    std::vector<uint8_t> *out) {
+                    std::vector<uint8_t> *out, const std::vector<uint8_t> &chunkFlags) {
   const size_t numPoints = static_cast<size_t>(std::max(packed.numPoints, 0));
   size_t total = 0;
   for (int32_t count : chunkCounts) {
@@ -1069,27 +1072,40 @@ bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &c
     }
     total += static_cast<size_t>(count);
   }
+  // Version 3 packs points as version 4 does, so its clouds are saved as they are.
   // Sizes are checked in size_t: clouds past 238M points overflow 32-bit byte counts.
-  if (packed.version < MIN_ZSTD_SPZ_HEADER_VERSION || numPoints == 0 || total != numPoints ||
+  if (packed.version < 3 || numPoints == 0 || total != numPoints ||
       packed.positions.size() != numPoints * 9 || packed.alphas.size() != numPoints ||
       packed.colors.size() != numPoints * 3 || packed.scales.size() != numPoints * 3 ||
       packed.rotations.size() != numPoints * 4 ||
       packed.sh.size() != numPoints * static_cast<size_t>(dimForDegree(packed.shDegree)) * 3) {
-    SpzLog("[SPZ ERROR] saveSpzChunked: needs a version %d cloud whose buffers and chunk counts "
-           "match its %zu points", MIN_ZSTD_SPZ_HEADER_VERSION, numPoints);
+    SpzLog("[SPZ ERROR] saveSpzChunked: needs a version 3 or 4 cloud whose buffers and chunk counts "
+           "match its %zu points", numPoints);
+    return false;
+  }
+  if (!chunkFlags.empty() &&
+      (chunkFlags.size() != chunkCounts.size() ||
+       std::any_of(chunkFlags.begin(), chunkFlags.end(),
+                   [](uint8_t flags) { return flags & ~SpzChunkIndex::kFlagStragglers; }))) {
+    SpzLog("[SPZ ERROR] saveSpzChunked: chunk flags must be one per chunk, each 0 or stragglers");
+    return false;
+  }
+  if (!chunksAreInZOrder(packed, chunkCounts)) {
+    SpzLog("[SPZ ERROR] saveSpzChunked: the points of a chunk must be in Z-order; arrange them "
+           "with orderInChunks or orderSpatially");
     return false;
   }
   if (!allExtensionsValid(packed.extensions)) {
     SpzLog("[SPZ ERROR] saveSpzChunked: invalid extension, nothing saved");
     return false;
   }
-  return savePacked(packed, packed.version, chunkCounts, out);
+  return savePacked(packed, LATEST_SPZ_HEADER_VERSION, chunkCounts, chunkFlags, out);
 }
 
 bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
-                    const std::string &filename) {
+                    const std::string &filename, const std::vector<uint8_t> &chunkFlags) {
   std::vector<uint8_t> data;
-  if (!saveSpzChunked(packed, chunkCounts, &data)) {
+  if (!saveSpzChunked(packed, chunkCounts, &data, chunkFlags)) {
     return false;
   }
   std::ofstream out(filename, std::ios::binary | std::ios::out);
