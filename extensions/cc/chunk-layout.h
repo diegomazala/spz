@@ -50,7 +50,8 @@ bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
 
 // Whether the points of every chunk follow the Z-order curve through their centers (bit 0 of the
 // key from x), which keeps a chunk's neighbours in space close in memory and in the streams.
-// Precondition: the version 2+ layout, and chunkCounts adding up to packed's points.
+// False too for chunks that aren't in packed: counts that aren't positive or that run past its
+// points, or the version 1 float16 layout.
 bool chunksAreInZOrder(const PackedGaussians& packed, const std::vector<int32_t>& chunkCounts);
 
 }  // namespace spz

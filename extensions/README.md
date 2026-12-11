@@ -266,7 +266,7 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
 
 - <a id="chunked-files"></a>**SPZ_NIANTIC_chunk_index** (`0x4E530003`) — The index of a chunked file: a version 4 file whose points are grouped into chunks that can each be read on their own, with HTTP range requests, from one `.spz`. Implemented in `extensions/cc/chunk-index-niantic.h` and `chunk-index-niantic.cc`; `chunk-layout.h` orders a cloud's points into chunks.
 
-  In a chunked file every core stream is one zstd frame per chunk, in chunk order, and a chunk is a run of consecutive points. A zstd decoder given a whole stream returns its frames' contents joined, so every version 4 reader, including builds without extension support, loads the file as an ordinary one. A reader that knows the index reads the header, the extension zone and the TOC (one read of the file's first bytes), then fetches only the frames of the chunks it wants: one byte range per stream, and one range per stream for any run of neighbouring chunks.
+  In a chunked file every core stream is one zstd frame per chunk, in chunk order, and a chunk is a run of consecutive points. A zstd decoder given a whole stream returns its frames' contents joined, so a version 4 reader that decodes every frame of a stream, as this library does with or without extension support, loads the file as an ordinary one; a reader that stops after a stream's first frame does not. A reader that knows the index reads the header, the extension zone and the TOC (the file's first `tocByteOffset + 16 * numStreams` bytes, both fields in the 32-byte header), then fetches only the frames of the chunks it wants: one byte range per stream, and one range per stream for any run of neighbouring chunks.
 
   The record describes the file's layout, not the cloud, so it is not in a cloud's `extensions`: `saveSpzChunked` writes it, `loadSpzChunkIndex` reads it, and saving a loaded cloud with `saveSpz` writes a plain file without it.
 
@@ -305,7 +305,7 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
   - the counts of the chunks without `REPLACE` don't add up to `numPoints`;
   - for any stream, the sizes of those chunks don't add up to the stream's `compressedSize` (for the last stream: exceed it).
 
-  That also covers a file whose streams a tool rewrote while keeping the record. Readers MUST skip the bytes of an entry past the fields they know, and bytes after the last entry.
+  That also covers a file whose streams a tool rewrote while keeping the record. Readers MUST skip the bytes of an entry past the fields they know, and bytes after the last entry, and MUST NOT reject an index for flag bits they don't know.
 
   Writers MUST record the decompressed size in every chunk's zstd frame header, and MUST store the points of a chunk in Z-order of their centers, so that neighbours in space are neighbours in memory once a chunk is loaded: sorted by the key that interleaves the top 21 bits of each 24-bit coordinate plus 2^23, x in the lowest bit, then y, then z. Chunks of 65,536 points keep the index small (60 bytes per chunk at six streams, about 92 KB per 100 million points) and cost under 1% in file size against single-frame streams of the same point order.
 
@@ -315,13 +315,13 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
   spz::saveSpzChunked(packed, counts, "chunked.spz");                        // packed bytes are kept as they are
 
   // Or with the caller's own chunks: chunk c holds the next counts[c] entries of order.
-  spz::orderInChunks(&packed, order, counts);                                // puts each chunk in Z-order
+  spz::orderInChunks(&packed, std::move(order), counts);                     // puts each chunk in Z-order
   spz::saveSpzChunked(packed, counts, "chunked.spz", flags);                 // flags: 0 or kFlagStragglers each
 
   auto index = spz::loadSpzChunkIndex(prefix, prefixSize);                   // header + zone + TOC is enough
   ```
 
-  `spz.chunk_spz(data, chunk_points=65536)` does the rewrite in Python (`spz.chunk_spz_as(data, order, chunk_counts, chunk_flags)` with the caller's chunks, `spz.load_chunk_index(data)` to read the index), and the `spz_chunk <input.spz> <output.spz> [points per chunk]` tool from the command line. The source can be a version 3 file; the result is always version 4. `saveSpzChunked` refuses chunks that aren't in Z-order, and `orderSpatially` and `orderInChunks` refuse clouds that carry per-point extension data (custom attributes), which reordering would detach from their points. The library doesn't write or read coarser levels yet.
+  `spz.chunk_spz(data, chunk_points=65536)` does the rewrite in Python (`spz.chunk_spz_as(data, order, chunk_counts, chunk_flags)` with the caller's chunks, `spz.load_chunk_index(data)` to read the index), and the `spz_chunk <input.spz> <output.spz> [points per chunk]` tool from the command line. The source can be a version 3 file; the result is always version 4. `saveSpzChunked` refuses chunks that aren't in Z-order, and `orderSpatially` and `orderInChunks` refuse clouds that carry per-point extension data (custom attributes), which reordering would detach from their points. A record of a type the build doesn't know is dropped with a warning, as in any load and save. The library doesn't write or read coarser levels yet.
 
 - **SPZ_ADOBE_safe_orbit_camera** (`0xADBE0002`) — Camera orbit limits (elevation min/max, radius min) for restricting the view. Implemented in `extensions/cc/safe-orbit-camera-adobe.h` and `safe-orbit-camera-adobe.cc`. See the main [README](../README.md) for attributes and defaults.
 

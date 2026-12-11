@@ -249,6 +249,7 @@ def test_files_without_an_index_have_none():
     (24 + 28, struct.pack("<II", 0, 1)),  # children that don't follow their parent
     (24 + 28, struct.pack("<II", 11, 1)),  # children past the last chunk
     (24 + 28, struct.pack("<II", 2**32 - 1, 2)),
+    (24 + 22, b"\x01"),                   # a replace chunk, whose points aren't in the core streams
 ])
 def test_an_index_that_does_not_describe_the_file_is_ignored(offset, value):
     data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
@@ -270,6 +271,12 @@ def test_longer_entries_and_trailing_bytes_are_skipped():
     toc_offset = 32 + len(record)
     rewritten = data[:16] + struct.pack("<I", toc_offset) + data[20:32] + record + data[40 + len(payload):]
     assert spz.load_chunk_index(rewritten) == spz.load_chunk_index(data)
+
+
+def test_flag_bits_the_reader_does_not_know_keep_the_index():
+    data = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    index = spz.load_chunk_index(_with_index_bytes(data, 24 + 22, b"\x82"))
+    assert [c["flags"] for c in index["chunks"]] == [0x82, 0, 0]
 
 
 def _point_rows(data):
@@ -307,6 +314,40 @@ def test_the_order_inside_a_chunk_is_the_librarys():
     # chunk_spz puts its own chunks in the same order.
     chunked = spz.chunk_spz(plain, 100)
     assert spz.chunk_spz_as(chunked, order.tolist(), [100] * 10) == chunked
+
+
+def _z_order_keys(data):
+    """Each point's Z-order key, computed from its center as extensions/README.md defines it."""
+    positions = np.asarray(spz.load_spz_from_buffer(data).positions, dtype=np.float64).reshape(-1, 3)
+    top = (np.round(positions * (1 << FRACTIONAL_BITS)).astype(np.int64) + (1 << 23)) >> 3
+    keys = np.zeros(len(top), dtype=np.int64)
+    for bit in range(21):
+        for axis in range(3):
+            keys |= ((top[:, axis] >> bit) & 1) << (3 * bit + axis)
+    return keys
+
+
+@pytest.mark.parametrize("chunk", [
+    lambda plain: spz.chunk_spz(plain, 300),
+    lambda plain: spz.chunk_spz_as(plain, np.random.default_rng(3).permutation(1000).tolist(), [300, 300, 400]),
+])
+def test_points_of_a_chunk_are_in_the_specs_z_order(chunk):
+    data = chunk(_save(_make_cloud(1000)))
+    keys = _z_order_keys(data)
+    assert len(np.unique(keys)) > 900  # the key tells the points apart
+    start = 0
+    for count in (c["count"] for c in spz.load_chunk_index(data)["chunks"]):
+        assert np.all(np.diff(keys[start:start + count]) >= 0)
+        start += count
+    assert start == 1000
+
+
+def test_points_with_the_same_key_keep_their_order():
+    cloud = _make_cloud(200)
+    cloud.positions = np.zeros(600, dtype=np.float32)
+    plain = _save(cloud)
+    chunked = spz.chunk_spz_as(plain, list(range(199, -1, -1)), [200])
+    np.testing.assert_array_equal(_point_rows(chunked), _point_rows(plain))
 
 
 @pytest.mark.parametrize("order, counts, flags", [

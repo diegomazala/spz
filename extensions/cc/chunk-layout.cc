@@ -136,6 +136,15 @@ bool canReorder(const PackedGaussians& packed, const char* caller) {
     SpzLog("[SPZ ERROR] %s: needs points in the version 2+ layout", caller);
     return false;
   }
+  const size_t numPoints = static_cast<size_t>(packed.numPoints);
+  bool sized = packed.positions.size() == numPoints * 9;
+  for (auto attr : kAllSplatAttributes) {
+    sized = sized && packedBuffer(packed, attr).size() % numPoints == 0;
+  }
+  if (!sized) {
+    SpzLog("[SPZ ERROR] %s: the cloud's buffers don't match its %zu points", caller, numPoints);
+    return false;
+  }
   for (const auto& extension : packed.extensions) {
     if (dynamic_cast<const SpzFramedExtension*>(extension.get())) {
       SpzLog("[SPZ ERROR] %s: extension 0x%08x holds per-point data, which reordering would detach "
@@ -151,9 +160,9 @@ bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
                    const std::vector<int32_t>& chunkCounts) {
   if (!canReorder(*packed, "orderInChunks")) return false;
   const size_t numPoints = static_cast<size_t>(packed->numPoints);
-  size_t total = 0;
+  uint64_t total = 0;  // 64 bits: the counts can pass 2^32 where size_t is 32 bits (WASM)
   for (int32_t count : chunkCounts) {
-    total += static_cast<size_t>(std::max(count, 0));
+    total += static_cast<uint64_t>(std::max(count, 0));
   }
   std::vector<bool> seen(numPoints, false);
   bool isPermutation = order.size() == numPoints;
@@ -201,6 +210,13 @@ bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
 }
 
 bool chunksAreInZOrder(const PackedGaussians& packed, const std::vector<int32_t>& chunkCounts) {
+  uint64_t total = 0;
+  for (int32_t count : chunkCounts) {
+    if (count <= 0) return false;
+    total += static_cast<uint64_t>(count);
+  }
+  if (packed.usesFloat16() || total * 9 > packed.positions.size()) return false;
+
   const uint8_t* positions = packed.positions.data();
   uint32_t i = 0;
   for (int32_t count : chunkCounts) {

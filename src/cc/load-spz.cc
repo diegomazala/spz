@@ -744,7 +744,7 @@ PackedGaussians loadPackedGaussiansFromNgsp(const uint8_t *data, size_t size,
     SpzLog("[SPZ ERROR] loadSpzPacked: stream count mismatch");
     return {};
   }
-  // Any extension frames follow the last core stream's zstd frame; decompressing the stream whole,
+  // Any extension frames follow the last core stream's zstd frames; decompressing the stream whole,
   // as readers that predate extension frames do, skips them.
   std::vector<DecompressTask> tasks;
   for (size_t i = 0; i < dests.size(); i++) {
@@ -968,7 +968,8 @@ bool writeNgsp(const PackedGaussians &packed, uint32_t version, const std::strin
 // flags for each; an empty frameRows writes each stream as a single frame. Precondition: frameRows
 // is empty or sums to packed.numPoints, and frameFlags is empty or as long as frameRows.
 bool savePacked(const PackedGaussians &packed, uint32_t version,
-                const std::vector<int32_t> &frameRows, const std::vector<uint8_t> &frameFlags,
+                const std::vector<int32_t> &frameRows,
+                [[maybe_unused]] const std::vector<uint8_t> &frameFlags,
                 std::vector<uint8_t> *out) {
 #ifdef SPZ_BUILD_EXTENSIONS
   std::optional<ExtensionFrameEncoder> extensions =
@@ -1064,17 +1065,18 @@ bool saveSpz(const GaussianCloud &g, const PackOptions &o, std::vector<uint8_t> 
 bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
                     std::vector<uint8_t> *out, const std::vector<uint8_t> &chunkFlags) {
   const size_t numPoints = static_cast<size_t>(std::max(packed.numPoints, 0));
-  size_t total = 0;
+  uint64_t total = 0;  // 64 bits: the counts can pass 2^32 where size_t is 32 bits (WASM)
   for (int32_t count : chunkCounts) {
     if (count <= 0) {
       SpzLog("[SPZ ERROR] saveSpzChunked: every chunk needs at least one point");
       return false;
     }
-    total += static_cast<size_t>(count);
+    total += static_cast<uint64_t>(count);
   }
   // Version 3 packs points as version 4 does, so its clouds are saved as they are.
   // Sizes are checked in size_t: clouds past 238M points overflow 32-bit byte counts.
-  if (packed.version < 3 || numPoints == 0 || total != numPoints ||
+  if (packed.version < 3 || packed.version > LATEST_SPZ_HEADER_VERSION || numPoints == 0 ||
+      total != numPoints ||
       packed.positions.size() != numPoints * 9 || packed.alphas.size() != numPoints ||
       packed.colors.size() != numPoints * 3 || packed.scales.size() != numPoints * 3 ||
       packed.rotations.size() != numPoints * 4 ||

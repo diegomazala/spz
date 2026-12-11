@@ -1,4 +1,5 @@
-#include <cstdlib>
+#include <charconv>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -13,7 +14,15 @@ int main(int argc, char *argv[]) {
         std::cerr << "Usage: spz_chunk <input.spz> <output.spz> [points per chunk = 65536]" << std::endl;
         return 1;
     }
-    const int chunkPoints = argc > 3 ? std::atoi(argv[3]) : 65536;
+    int chunkPoints = 65536;
+    if (argc > 3) {
+        const char *end = argv[3] + std::strlen(argv[3]);
+        const auto parsed = std::from_chars(argv[3], end, chunkPoints);
+        if (parsed.ec != std::errc() || parsed.ptr != end || chunkPoints <= 0) {
+            std::cerr << "Error: points per chunk must be a positive whole number, not " << argv[3] << std::endl;
+            return 1;
+        }
+    }
 
     spz::PackedGaussians packed;
     {
@@ -25,7 +34,8 @@ int main(int argc, char *argv[]) {
         std::vector<uint8_t> data(static_cast<size_t>(in.tellg()));
         in.seekg(0, std::ios::beg);
         in.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(data.size()));
-        // Every extension is loaded, so none is lost in the rewrite.
+        // Every extension this build knows is loaded and kept; a record it doesn't know is dropped,
+        // with a warning, as in any load and save.
         spz::UnpackOptions options;
         options.customAttributes = std::nullopt;
         packed = spz::loadSpzPacked(data.data(), data.size(), options);
