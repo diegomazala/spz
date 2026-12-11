@@ -35,10 +35,12 @@ SOFTWARE.
 namespace spz {
 namespace {
 // Payload: a head, then chunkCount entries of entryBytes each. All little-endian.
-//   head:  u8 version, u8 numStreams, u16 entryBytes, u32 chunkCount, u32 rootCount, u32 reserved,
-//          u64 extraOffset
-//   entry: u32 count, i24 min[3], i24 max[3], u8 flags, u8 reserved, f32 error, u32 firstChild,
+//   head:  u8 version, u8 numStreams, u16 entryBytes, u32 chunkCount, u32 rootCount,
+//          u32 requiredFeatures, u64 extraOffset
+//   entry: u32 count, i24 min[3], i24 max[3], u8 flags, u8 maxScale, f32 error, u32 firstChild,
 //          u32 childCount, u32 size[numStreams]
+// rootCount, extraOffset, error, firstChild and childCount are kept for coarser levels in a later
+// revision: written as chunkCount, 0, 0, 0 and 0, and not read.
 constexpr size_t kHeadBytes = 24;
 constexpr size_t kEntryFixedBytes = 36;
 
@@ -63,11 +65,13 @@ std::optional<SpzChunkIndex> parseChunkIndex(const uint8_t* payload, size_t size
   index.numStreams = payload[1];
   const size_t entryBytes = readAt<uint16_t>(payload + 2);
   const size_t chunkCount = readAt<uint32_t>(payload + 4);
-  index.rootCount = readAt<uint32_t>(payload + 8);
-  index.extraOffset = readAt<uint64_t>(payload + 16);
+  if (readAt<uint32_t>(payload + 12) != 0) {
+    SpzLog("[SPZ WARNING] chunk index: the file needs a feature this reader doesn't know");
+    return std::nullopt;
+  }
   const size_t knownBytes = kEntryFixedBytes + size_t{index.numStreams} * sizeof(uint32_t);
-  // Later versions may grow the entries (entryBytes) or append fields after them.
-  if (index.numStreams == 0 || entryBytes < knownBytes || index.rootCount > chunkCount ||
+  // Later revisions may grow the entries (entryBytes) or append fields after them.
+  if (index.numStreams == 0 || entryBytes < knownBytes ||
       chunkCount > (size - kHeadBytes) / entryBytes) {
     SpzLog("[SPZ ERROR] chunk index: head doesn't match the record's %zu bytes", size);
     return std::nullopt;
@@ -83,13 +87,11 @@ std::optional<SpzChunkIndex> parseChunkIndex(const uint8_t* payload, size_t size
       chunk.max[axis] = packedCoordinate(e + 4, 1, axis);
     }
     chunk.flags = e[22];
-    chunk.error = readAt<float>(e + 24);
-    chunk.firstChild = readAt<uint32_t>(e + 28);
-    chunk.childCount = readAt<uint32_t>(e + 32);
-    if (chunk.childCount > 0 &&
-        (chunk.firstChild <= i || chunk.firstChild >= chunkCount ||
-         chunk.childCount > chunkCount - chunk.firstChild)) {
-      SpzLog("[SPZ ERROR] chunk index: chunk %zu's children don't follow it", i);
+    chunk.maxScale = e[23];
+    if (!(chunk.flags & SpzChunkIndex::kFlagNotCore) &&
+        (chunk.count == 0 || chunk.min[0] > chunk.max[0] || chunk.min[1] > chunk.max[1] ||
+         chunk.min[2] > chunk.max[2])) {
+      SpzLog("[SPZ ERROR] chunk index: chunk %zu has no points or an inverted box", i);
       return std::nullopt;
     }
     chunk.sizes.resize(index.numStreams);
@@ -99,13 +101,12 @@ std::optional<SpzChunkIndex> parseChunkIndex(const uint8_t* payload, size_t size
 }
 }  // namespace
 
-std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
+std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions, const uint8_t* scales,
                                             const std::vector<int32_t>& counts,
                                             const std::vector<uint8_t>& flags,
                                             const std::vector<std::vector<uint8_t>>& frames) {
   SpzChunkIndex index;
   index.numStreams = static_cast<uint8_t>(frames.size() / counts.size());
-  index.rootCount = static_cast<uint32_t>(counts.size());
   index.chunks.resize(counts.size());
   size_t first = 0;
   for (size_t c = 0; c < counts.size(); c++) {
@@ -120,6 +121,7 @@ std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
         chunk.max[axis] = std::max(chunk.max[axis], v);
       }
     }
+    chunk.maxScale = *std::max_element(scales + first * 3, scales + (first + chunk.count) * 3);
     first += chunk.count;
     for (size_t s = 0; s < index.numStreams; s++) {
       const size_t bytes = frames[s * counts.size() + c].size();
@@ -139,18 +141,18 @@ std::string chunkIndexRecord(const SpzChunkIndex& index) {
   writeValue(os, index.numStreams);
   writeValue(os, static_cast<uint16_t>(kEntryFixedBytes + index.numStreams * sizeof(uint32_t)));
   writeValue(os, static_cast<uint32_t>(index.chunks.size()));
-  writeValue(os, index.rootCount);
-  writeValue(os, uint32_t{0});
-  writeValue(os, index.extraOffset);
+  writeValue(os, static_cast<uint32_t>(index.chunks.size()));  // rootCount
+  writeValue(os, uint32_t{0});                                 // requiredFeatures
+  writeValue(os, uint64_t{0});                                 // extraOffset
   for (const SpzChunk& chunk : index.chunks) {
     writeValue(os, chunk.count);
     for (int32_t v : chunk.min) writeInt24(os, v);
     for (int32_t v : chunk.max) writeInt24(os, v);
     writeValue(os, chunk.flags);
-    writeValue(os, uint8_t{0});
-    writeValue(os, chunk.error);
-    writeValue(os, chunk.firstChild);
-    writeValue(os, chunk.childCount);
+    writeValue(os, chunk.maxScale);
+    writeValue(os, 0.0f);         // error
+    writeValue(os, uint32_t{0});  // firstChild
+    writeValue(os, uint32_t{0});  // childCount
     for (uint32_t size : chunk.sizes) writeValue(os, size);
   }
   std::ostringstream record;
@@ -161,17 +163,13 @@ std::string chunkIndexRecord(const SpzChunkIndex& index) {
 std::optional<SpzChunkIndex> findChunkIndex(const uint8_t* zone, size_t zoneSize) {
   // Records are [u32 type][u32 byteLength][payload], back to back.
   constexpr size_t kRecordHeadBytes = 2 * sizeof(uint32_t);
-  for (size_t at = 0; zoneSize - at >= kRecordHeadBytes;) {
-    const uint32_t type = readAt<uint32_t>(zone + at);
-    const size_t byteLength = readAt<uint32_t>(zone + at + sizeof(uint32_t));
-    at += kRecordHeadBytes;
-    if (byteLength > zoneSize - at) break;
-    if (type == static_cast<uint32_t>(SpzExtensionType::SPZ_NIANTIC_chunk_index)) {
-      return parseChunkIndex(zone + at, byteLength);
-    }
-    at += byteLength;
+  if (zoneSize < kRecordHeadBytes ||
+      readAt<uint32_t>(zone) != static_cast<uint32_t>(SpzExtensionType::SPZ_NIANTIC_chunk_index)) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  const size_t byteLength = readAt<uint32_t>(zone + sizeof(uint32_t));
+  if (byteLength > zoneSize - kRecordHeadBytes) return std::nullopt;
+  return parseChunkIndex(zone + kRecordHeadBytes, byteLength);
 }
 
 }  // namespace spz

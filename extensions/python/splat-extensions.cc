@@ -201,16 +201,12 @@ void register_extensions(nb::module_& m) {
                   entry["min"] = chunk.min;
                   entry["max"] = chunk.max;
                   entry["flags"] = chunk.flags;
-                  entry["error"] = chunk.error;
-                  entry["first_child"] = chunk.firstChild;
-                  entry["child_count"] = chunk.childCount;
+                  entry["max_scale"] = chunk.maxScale;
                   entry["sizes"] = chunk.sizes;
                   chunks.append(entry);
               }
               nb::dict result;
               result["num_streams"] = index->numStreams;
-              result["root_count"] = index->rootCount;
-              result["extra_offset"] = index->extraOffset;
               result["chunks"] = chunks;
               return result;
           },

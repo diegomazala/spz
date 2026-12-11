@@ -1047,7 +1047,8 @@ bool savePacked(const PackedGaussians &packed, uint32_t version,
   if (!frameRows.empty()) {
     // The index goes first, so a reader finds it at the start of the zone.
     const std::optional<SpzChunkIndex> index =
-      flatChunkIndex(packed.positions.data(), frameRows, frameFlags, compressed);
+      flatChunkIndex(packed.positions.data(), packed.scales.data(), frameRows, frameFlags,
+                     compressed);
     if (!index) {
       return false;
     }
@@ -1151,12 +1152,12 @@ std::optional<SpzChunkIndex> loadSpzChunkIndex(const uint8_t *data, size_t size)
   if (!index) return std::nullopt;
 
   // Core chunks, in order, must account for every point and every stream's frames; after them the
-  // last stream may hold replace chunks and extension frames. An index that fails this describes
-  // another layout (e.g. a tool rewrote the streams and kept the record), so it is ignored.
+  // last stream may hold extension frames. An index that fails this describes another layout
+  // (e.g. a tool rewrote the streams and kept the record), so it is ignored.
   uint64_t points = 0;
   std::vector<uint64_t> streamBytes(header.numStreams, 0);
   for (const SpzChunk &chunk : index->chunks) {
-    if (chunk.flags & SpzChunkIndex::kFlagReplace) continue;
+    if (chunk.flags & SpzChunkIndex::kFlagNotCore) continue;
     points += chunk.count;
     for (size_t s = 0; s < chunk.sizes.size() && s < streamBytes.size(); s++) {
       streamBytes[s] += chunk.sizes[s];

@@ -42,34 +42,29 @@ namespace spz {
 
 struct SpzChunk {
   uint32_t count = 0;  // points in the chunk
-  // Box of the chunk's centers, in the file's fixed-point position units (the values the positions
-  // stream stores). A parent's box encloses its children's.
+  // Inclusive box of the chunk's centers, in the file's fixed-point position units (the values the
+  // positions stream stores).
   std::array<int32_t, 3> min = {0, 0, 0};
   std::array<int32_t, 3> max = {0, 0, 0};
   uint8_t flags = 0;
-  // Scene units of detail the chunk leaves out; 0 at full detail.
-  float error = 0.0f;
-  // Children are consecutive entries that come after their parent.
-  uint32_t firstChild = 0;
-  uint32_t childCount = 0;
+  // The largest byte in the chunk's scales: no splat of the chunk reaches further than
+  // 3 * exp(maxScale / 16 - 10) from its center, so a box padded by that much holds them whole.
+  uint8_t maxScale = 0;
   // Compressed bytes of the chunk's zstd frame in each core stream, in stream order.
   std::vector<uint32_t> sizes;
 };
 
 struct SpzChunkIndex {
   static constexpr uint8_t kVersion = 1;
-  // The chunk's points stand in for its children's: it is stored outside the core streams, from
-  // extraOffset on, where readers that don't know the index never see it.
-  static constexpr uint8_t kFlagReplace = 1 << 0;
+  // The entry is not a chunk of the core streams: it has no frames there and its count is not part
+  // of the file's points. No version 1 writer sets it; it is kept for a later revision (coarser
+  // levels), and a reader leaves such entries out of the offsets, the counts and what it draws.
+  static constexpr uint8_t kFlagNotCore = 1 << 0;
   // The chunk gathers points that lie apart from the rest of the scene, moved out of the other
   // chunks so that their boxes stay tight. A reader can frame the scene without it and read it last.
   static constexpr uint8_t kFlagStragglers = 1 << 1;
 
   uint8_t numStreams = 0;
-  // The first rootCount chunks are roots. In a flat file every chunk is one.
-  uint32_t rootCount = 0;
-  // Where replace chunks start, from the start of the last core stream's data; 0 if there are none.
-  uint64_t extraOffset = 0;
   std::vector<SpzChunk> chunks;
 };
 
@@ -80,12 +75,12 @@ inline int32_t packedCoordinate(const uint8_t* positions, size_t i, int axis) {
   return static_cast<int32_t>(bits << 8) >> 8;
 }
 
-// Returns the index of a flat file (no hierarchy): chunk c holds the next counts[c] points of
-// positions and carries flags[c] (no flags if empty). frames holds every core stream's compressed
-// frames, stream after stream, one per chunk. Returns std::nullopt (after logging) if a frame's
-// size doesn't fit the index's 32 bits. Precondition: frames.size() is a non-zero multiple of
-// counts.size(), and flags is empty or as long as counts.
-std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
+// Returns the index of a file: chunk c holds the next counts[c] points of positions and scales
+// (3 bytes per point) and carries flags[c] (no flags if empty). frames holds every core stream's
+// compressed frames, stream after stream, one per chunk. Returns std::nullopt (after logging) if a
+// frame's size doesn't fit the index's 32 bits. Precondition: frames.size() is a non-zero multiple
+// of counts.size(), and flags is empty or as long as counts.
+std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions, const uint8_t* scales,
                                             const std::vector<int32_t>& counts,
                                             const std::vector<uint8_t>& flags,
                                             const std::vector<std::vector<uint8_t>>& frames);
@@ -93,8 +88,9 @@ std::optional<SpzChunkIndex> flatChunkIndex(const uint8_t* positions,
 // Returns the whole extension record (type, byteLength, payload) for index.
 std::string chunkIndexRecord(const SpzChunkIndex& index);
 
-// Finds and parses the chunk index among the records of an extension zone. Returns std::nullopt if
-// there is none, or (after logging) if it is malformed.
+// Parses the chunk index of an extension zone, which is the zone's first record. Returns
+// std::nullopt if the first record is not one, or (after logging) if it is malformed or needs a
+// feature this reader doesn't know.
 std::optional<SpzChunkIndex> findChunkIndex(const uint8_t* zone, size_t zoneSize);
 
 }  // namespace spz

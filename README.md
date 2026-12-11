@@ -139,7 +139,7 @@ Bytes  (tbo+N*16)..end:   N independent ZSTD-compressed attribute streams
 
 `tbo` = `tocByteOffset` from the header. When no extensions are present, `tbo = 32`.
 
-Each TOC entry covers one core stream, in this order, omitting empty ones: positions, alphas, colors, scales, rotations, spherical harmonics (absent when `shDegree` is 0). Each stream's data is one or more zstd frames back to back, which a zstd decoder given the whole stream returns as one ([RFC 8878 §3.1](https://www.rfc-editor.org/rfc/rfc8878#section-3.1)): one frame in a plain file, one per chunk in a [chunked file](extensions/README.md#chunked-files). The **last** stream's zstd frames may be followed by extension frames (see [Extension frames](#extension-frames)). A stream's `compressedSize` covers all of its bytes; its `uncompressedSize` counts only its own zstd frames.
+Each TOC entry covers one core stream, in this order, omitting empty ones: positions, alphas, colors, scales, rotations, spherical harmonics (absent when `shDegree` is 0). Each stream's data is one or more zstd frames back to back: one frame in a plain file, one per chunk in a [chunked file](extensions/README.md#chunked-files). Readers MUST decode every frame of a stream and join the results, which is what zstd defines for concatenated frames ([RFC 8878 §3.1](https://www.rfc-editor.org/rfc/rfc8878#section-3.1)) and what `ZSTD_decompress` does; a reader that decodes only the first frame reads a chunked file wrongly. The **last** stream's zstd frames may be followed by extension frames (see [Extension frames](#extension-frames)). A stream's `compressedSize` covers all of its bytes; its `uncompressedSize` counts only its own zstd frames.
 
 #### Extension frames
 

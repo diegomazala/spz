@@ -266,48 +266,72 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
 
 - <a id="chunked-files"></a>**SPZ_NIANTIC_chunk_index** (`0x4E530003`) — The index of a chunked file: a version 4 file whose points are grouped into chunks that can each be read on their own, with HTTP range requests, from one `.spz`. Implemented in `extensions/cc/chunk-index-niantic.h` and `chunk-index-niantic.cc`; `chunk-layout.h` orders a cloud's points into chunks.
 
-  In a chunked file every core stream is one zstd frame per chunk, in chunk order, and a chunk is a run of consecutive points. A zstd decoder given a whole stream returns its frames' contents joined, so a version 4 reader that decodes every frame of a stream, as this library does with or without extension support, loads the file as an ordinary one; a reader that stops after a stream's first frame does not. A reader that knows the index reads the header, the extension zone and the TOC (the file's first `tocByteOffset + 16 * numStreams` bytes, both fields in the 32-byte header), then fetches only the frames of the chunks it wants: one byte range per stream, and one range per stream for any run of neighbouring chunks.
+  **A chunked file.** A chunk is a run of consecutive points. Every core stream is one zstd frame per chunk, in chunk order, so a chunk's frame in a stream decodes to that stream's rows of the chunk's points. Nothing else differs from a plain file of the same points in the same order: the header, the TOC and the decoded streams are identical.
+
+  **Readers that don't know the index** load the file whole, provided they decode every zstd frame of a stream, as the [core format](../README.md) requires. This library does, with or without extension support; a build without it logs the "unknown extension" warning above, which is harmless here. A reader built on a zstd call that stops after the first frame reads only the first chunk or fails. Such calls exist: Node 22's `zlib.zstdDecompressSync` and Python 3.15's `compression.zstd.ZstdDecompressor.decompress` both return the first frame only.
+
+  **Readers that know the index** read the file's first `tocByteOffset + 16 * numStreams` bytes (both fields are in the 32-byte header), which hold the header, the index and the TOC, then fetch only the frames of the chunks they want: one byte range per stream for a chunk, and one per stream for any run of chunks that are consecutive in the index.
 
   The record describes the file's layout, not the cloud, so it is not in a cloud's `extensions`: `saveSpzChunked` writes it, `loadSpzChunkIndex` reads it, and saving a loaded cloud with `saveSpz` writes a plain file without it.
 
-  **Payload** (little-endian):
+  **Payload** (little-endian). The record is the first record of the extension zone, and a file has at most one; a record of this type anywhere else is ignored.
 
   ```
   u8  version = 1
   u8  numStreams                   // the header's
   u16 entryBytes                   // >= 36 + 4 * numStreams
   u32 chunkCount
-  u32 rootCount                    // the first rootCount chunks are roots
-  u32 reserved = 0
-  u64 extraOffset                  // where replace chunks start, from the start of the last core
-                                   // stream's data; 0 if there are none
+  u32 rootCount = chunkCount       // reserved
+  u32 requiredFeatures = 0         // a set bit names a feature a reader must know to use the index
+  u64 extraOffset = 0              // reserved
   chunkCount x {                   // entryBytes each
-    u32 count                      // points in the chunk
-    i24 min[3], i24 max[3]         // box of its centers, in the positions stream's fixed-point units
-    u8  flags                      // bit 0: REPLACE, bit 1: STRAGGLERS
-    u8  reserved = 0
-    f32 error                      // scene units of detail the chunk leaves out; 0 at full detail
-    u32 firstChild, u32 childCount // children are consecutive entries after their parent
-    u32 size[numStreams]           // compressed bytes of its zstd frame in each core stream
+    u32 count                      // points in the chunk, at least 1
+    i24 min[3], i24 max[3]         // box of its centers, bounds included: x, y, z, two's complement,
+                                   // in the positions stream's fixed-point units
+    u8  flags                      // bit 0: NOT_CORE, bit 1: STRAGGLERS
+    u8  maxScale                   // the largest byte among the chunk's rows of the scales stream
+    f32 error = 0                  // reserved
+    u32 firstChild = 0             // reserved
+    u32 childCount = 0             // reserved
+    u32 size[numStreams]           // compressed bytes of its zstd frame in each core stream, in TOC order
   }
   ```
 
-  Frame offsets are not stored: a chunk's frame in a stream starts where the previous core chunk's ends, the first one at the stream's start. The boxes are exact, and convert between coordinate systems as positions do.
+  **Chunks and offsets.** An entry without `NOT_CORE` is a core chunk. The core chunks, in entry order, are the file's points in order: the first holds points 0 to `count - 1`, the next the points after those. Frame offsets are not stored. In each stream a core chunk's frame starts where the previous core chunk's ends, and the first starts at the stream's start, which is the end of the TOC plus the `compressedSize` of the streams before it. Offsets pass 4 GiB in large files, so readers MUST add them up in 64 bits. A chunk's frame decodes to `count` times the stream's bytes per point: 9 for positions, 1 for alphas, 3 for colors, 3 for scales, 4 for rotations, and 9, 24, 45 or 72 for spherical harmonics of degree 1 to 4.
 
-  A flat file, which is what this library writes, has every chunk a root with no children, `error` 0 and all the file's points at full detail: a spatial division of the cloud and nothing else. The hierarchy fields let a file also carry coarser levels. A parent without `REPLACE` holds some of its region's points in the core streams and its children add the rest. A parent with `REPLACE` holds merged points that stand in for its children's; it is not part of the core streams, and is stored from `extraOffset` on as one zstd skippable frame (magic `0x184D2A54`) holding its frame for each stream back to back, where readers that don't know the index never see it and so draw every point once. Its bytes count in the last stream's `compressedSize`, as extension frames do, and extension frames follow the replace chunks.
+  **Boxes.** Every center of a chunk lies inside its box. Writers SHOULD write the tight box, as this library does, and readers may rely only on containment. Dividing by 2^`fractionalBits` gives coordinates in the coordinate system the file stores; a reader that converts positions to another system converts the boxes the same way, and where an axis is flipped that axis's `min` and `max` change places. A box bounds centers, not splats, and `maxScale` bounds how far the chunk's splats reach past it: growing the box on every side by `3 * exp(maxScale / 16 - 10)`, the 3σ reach of the chunk's largest splat, gives a box that holds every splat of the chunk whole. A reader that culls chunks by box and must not drop a visible splat uses the grown box. One large splat makes the pad large, so a reader MAY cull by the plain box and accept that a splat centered just outside the view arrives late.
 
-  A chunk with `STRAGGLERS` gathers points that lie apart from the rest of the scene, which a writer moved out of the other chunks so that their boxes stay tight. Its box bounds its centers like any other, and its points are part of the cloud: a reader that shows the whole file draws them. A reader MAY frame the scene from the boxes of the other chunks and read these chunks last. The flag promises nothing about how much of the scene the other boxes cover.
+  **Flags.**
+  - `NOT_CORE` (bit 0): the entry is not a chunk of the core streams. Version 1 writers never set it. Readers MUST leave such an entry out of the offsets and out of the point count, and MUST NOT draw it; its other fields have no meaning in version 1. The bit is kept for coarser levels in a later revision, and this rule is what lets a version 1 reader load such a file correctly, drawing every point once.
+  - `STRAGGLERS` (bit 1): the chunk gathers points that lie apart from the rest of the scene, which a writer moved out of the other chunks so that their boxes stay tight. The flag is advice and never changes which points are the file's: its box bounds its centers like any other, and a reader that shows the whole file draws its points. A reader MAY frame the scene from the boxes of the unflagged chunks (from all boxes if every chunk is flagged) and read flagged chunks last. The flag promises nothing about how much of the scene the other boxes cover.
+  - Writers MUST write the other bits as 0, and readers MUST ignore them.
 
-  Readers MUST ignore the index and load the file whole when:
-  - `version` is not 1, `numStreams` differs from the header's, or `entryBytes` is too small;
-  - `rootCount` exceeds `chunkCount`, or the record is too short for `chunkCount` entries;
-  - a chunk with `childCount` above 0 has children that don't all come after it, or that run past the last entry;
-  - the counts of the chunks without `REPLACE` don't add up to `numPoints`;
-  - for any stream, the sizes of those chunks don't add up to the stream's `compressedSize` (for the last stream: exceed it).
+  **Reserved fields.** `rootCount`, `extraOffset`, `error`, `firstChild` and `childCount` are kept for levels of detail in a later revision. Writers MUST write the values shown above, and readers MUST ignore them. Version 1 has no levels of detail: every chunk holds points of the file at full detail, each point in one chunk.
 
-  That also covers a file whose streams a tool rewrote while keeping the record. Readers MUST skip the bytes of an entry past the fields they know, and bytes after the last entry, and MUST NOT reject an index for flag bits they don't know.
+  **Later revisions.** A revision that readers of version 1 can still use adds fields to the entries (a larger `entryBytes`), bytes after the last entry, or flag bits; readers MUST skip the bytes of an entry past the fields they know and the bytes after the last entry. A revision that changes what the fields above mean sets a bit of `requiredFeatures`. Version 1 defines no bit.
 
-  Writers MUST record the decompressed size in every chunk's zstd frame header, and MUST store the points of a chunk in Z-order of their centers, so that neighbours in space are neighbours in memory once a chunk is loaded: sorted by the key that interleaves the top 21 bits of each 24-bit coordinate plus 2^23, x in the lowest bit, then y, then z. Chunks of 65,536 points keep the index small (60 bytes per chunk at six streams, about 92 KB per 100 million points) and cost under 1% in file size against single-frame streams of the same point order.
+  **When not to use the index.** A reader MUST NOT use the index, and MAY load the file whole as a reader that doesn't know the index does, when:
+  - `version` is not 1, or `requiredFeatures` has a bit the reader doesn't know;
+  - `numStreams` differs from the header's, `entryBytes` is below `36 + 4 * numStreams`, or the record is too short for `chunkCount` entries;
+  - a core chunk has a `count` of 0, or a `min` above its `max` on any axis;
+  - the counts of the core chunks don't add up to `numPoints`;
+  - for any stream, the sizes of the core chunks don't add up to the stream's `compressedSize` (for the last stream: exceed it, since extension frames may follow).
+
+  That also covers a file whose streams a tool rewrote while keeping the record.
+
+  **Reading a chunk.** Before allocating for a fetched frame, a reader MUST check that the range is exactly one zstd frame whose header records a decompressed size of `count` times the stream's bytes per point, and MUST decode into a buffer of that size. The checks above compare sizes, not content: like the core streams, version 1 carries no checksum of its own. A writer MAY set zstd's content checksum on its frames, which zstd decoders verify. Every read is a single byte range. A reader SHOULD fetch a run of consecutive chunks as one range per stream, MAY bridge a short gap between two runs when that costs less than another request, and MAY fetch some streams later than others (spherical harmonics are often more than half of a chunk's bytes). The index describes one version of the file: a reader that fetches chunks after the index SHOULD make those requests conditional on the validator of its first response (`If-Match` with the `ETag`), so that a file replaced in between fails the request instead of decoding as garbage.
+
+  **Writers** MUST:
+  - write every core stream as one zstd frame per core chunk, in entry order, and record the decompressed size in each frame's header;
+  - keep each frame below 4 GiB, the range of `size`;
+  - write `maxScale`, the reserved fields and the unused flag bits as given above;
+  - store the points of a chunk in ascending order of their Z-order key, points with equal keys in any order. The key interleaves the top 21 bits of the three stored coordinates, x lowest: with `c[a]` the 24-bit signed coordinate of axis `a` (0 for x, 1 for y, 2 for z) as the positions stream stores it, and `t[a] = (c[a] + 2^23) >> 3`, bit `3 * b + a` of the key is bit `b` of `t[a]`, for `b` from 0 to 20. Readers MAY rely on this order, which keeps neighbours in space neighbours in memory once a chunk is loaded.
+
+  Writers SHOULD make each chunk a compact region of space, and SHOULD order the chunks so that chunks a view needs together are consecutive in the index, since those merge into one range per stream. Chunks of 32,768 to 65,536 points are a good size. At 65,536 the index is small (60 bytes per chunk at six streams, about 92 KB per 100 million points) and the file grows by under 1% against single-frame streams of the same point order. A reader fetches the whole index before any chunk and version 1 has no paged index, so much smaller chunks cost every reader: at 4,096 points the index is about 1.5 MB per 100 million points.
+
+  **Limits and scope.** `chunkCount` is bounded only by the record's u32 `byteLength`. Per-point extension data (custom attributes) is not addressable by chunk in version 1: its extension frames are cut independently of the chunks. A chunked file is still one cloud in one coordinate frame at one level of detail; scenes that need several levels of detail or more extent than SPZ's fixed-point positions hold are the job of a tileset such as 3D Tiles.
+
+  **Sample.** `samples/chunked.spz` is a chunked file for testing readers: 2,000 points of degree 0 in four chunks of 600, 600, 600 and 200 points, the last flagged `STRAGGLERS`. `tests/python/test_chunked_sample.py` rebuilds its points and checks them against a whole-file load.
 
   ```cpp
   spz::PackedGaussians packed = spz::loadSpzPacked(data, size, options);   // options.customAttributes = std::nullopt
@@ -321,7 +345,7 @@ Extension frames exist only in version 4 files: `saveSpz` refuses older versions
   auto index = spz::loadSpzChunkIndex(prefix, prefixSize);                   // header + zone + TOC is enough
   ```
 
-  `spz.chunk_spz(data, chunk_points=65536)` does the rewrite in Python (`spz.chunk_spz_as(data, order, chunk_counts, chunk_flags)` with the caller's chunks, `spz.load_chunk_index(data)` to read the index), and the `spz_chunk <input.spz> <output.spz> [points per chunk]` tool from the command line. The source can be a version 3 file; the result is always version 4. `saveSpzChunked` refuses chunks that aren't in Z-order, and `orderSpatially` and `orderInChunks` refuse clouds that carry per-point extension data (custom attributes), which reordering would detach from their points. A record of a type the build doesn't know is dropped with a warning, as in any load and save. The library doesn't write or read coarser levels yet.
+  `spz.chunk_spz(data, chunk_points=65536)` does the rewrite in Python (`spz.chunk_spz_as(data, order, chunk_counts, chunk_flags)` with the caller's chunks, `spz.load_chunk_index(data)` to read the index), and the `spz_chunk <input.spz> <output.spz> [points per chunk]` tool from the command line. The source can be a version 3 file; the result is always version 4. `saveSpzChunked` refuses chunks that aren't in Z-order, and `orderSpatially` and `orderInChunks` refuse clouds that carry per-point extension data (custom attributes), which reordering would detach from their points. A record of a type the build doesn't know is dropped with a warning, as in any load and save.
 
 - **SPZ_ADOBE_safe_orbit_camera** (`0xADBE0002`) — Camera orbit limits (elevation min/max, radius min) for restricting the view. Implemented in `extensions/cc/safe-orbit-camera-adobe.h` and `safe-orbit-camera-adobe.cc`. See the main [README](../README.md) for attributes and defaults.
 

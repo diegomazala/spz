@@ -70,20 +70,22 @@ def _int24(payload, at):
 def _index(info):
     """The chunk index, parsed from the record's bytes as extensions/README.md lays them out."""
     payload = next(p for t, p in info["records"] if t == CHUNK_INDEX_TYPE)
-    version, num_streams, entry_bytes, chunk_count, root_count, _, extra_offset = INDEX_HEAD.unpack_from(payload)
+    version, num_streams, entry_bytes, chunk_count, root_count, required, extra_offset = INDEX_HEAD.unpack_from(payload)
     assert version == 1 and entry_bytes == 36 + 4 * num_streams
     assert len(payload) == INDEX_HEAD.size + chunk_count * entry_bytes
+    # The fields kept for a later revision hold the values the spec fixes.
+    assert (root_count, required, extra_offset) == (chunk_count, 0, 0)
     chunks = []
     for i in range(chunk_count):
         at = INDEX_HEAD.size + i * entry_bytes
         (count,) = struct.unpack_from("<I", payload, at)
         box = [_int24(payload, at + 4 + 3 * k) for k in range(6)]
-        flags, _, error, first_child, child_count = struct.unpack_from("<BBfII", payload, at + 22)
+        flags, max_scale, error, first_child, child_count = struct.unpack_from("<BBfII", payload, at + 22)
+        assert (error, first_child, child_count) == (0.0, 0, 0)
         sizes = struct.unpack_from(f"<{num_streams}I", payload, at + 36)
-        chunks.append({"count": count, "min": box[:3], "max": box[3:], "flags": flags, "error": error,
-                       "first_child": first_child, "child_count": child_count, "sizes": sizes})
-    return {"num_streams": num_streams, "root_count": root_count, "extra_offset": extra_offset,
-            "chunks": chunks}
+        chunks.append({"count": count, "min": box[:3], "max": box[3:], "flags": flags,
+                       "max_scale": max_scale, "sizes": sizes})
+    return {"num_streams": num_streams, "chunks": chunks}
 
 
 @pytest.mark.parametrize("sh_degree", [0, 1, 3])
@@ -103,8 +105,7 @@ def test_index_accounts_for_every_point_and_frame():
     assert info["records"][0][0] == CHUNK_INDEX_TYPE
     assert index["num_streams"] == info["num_streams"] == 6
     assert [c["count"] for c in chunks] == [100] * 10 + [50]
-    assert index["root_count"] == len(chunks) and index["extra_offset"] == 0
-    assert all(c["flags"] == 0 and c["error"] == 0 and c["child_count"] == 0 for c in chunks)
+    assert all(c["flags"] == 0 for c in chunks)
     for s, (compressed, uncompressed) in enumerate(info["toc"]):
         assert sum(c["sizes"][s] for c in chunks) == compressed
         assert uncompressed % info["num_points"] == 0
@@ -221,8 +222,7 @@ def test_library_reads_the_index_the_spec_describes():
     data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
     index = spz.load_chunk_index(data)
     expected = _index(_parse(data))
-    assert {k: index[k] for k in ("num_streams", "root_count", "extra_offset")} == \
-        {k: expected[k] for k in ("num_streams", "root_count", "extra_offset")}
+    assert index["num_streams"] == expected["num_streams"]
     assert [{**c, "sizes": tuple(c["sizes"])} for c in index["chunks"]] == expected["chunks"]
 
 
@@ -243,13 +243,11 @@ def test_files_without_an_index_have_none():
     (0, b"\x02"),                         # a version this reader doesn't know
     (1, b"\x05"),                         # stream count that isn't the header's
     (2, struct.pack("<H", 59)),           # entries too short for their fields
-    (8, struct.pack("<I", 12)),           # more roots than chunks
+    (12, struct.pack("<I", 1)),           # a feature this reader doesn't know
     (24, struct.pack("<I", 99)),          # counts that don't sum to the file's points
     (24 + 36, struct.pack("<I", 1)),      # sizes that don't sum to the stream's bytes
-    (24 + 28, struct.pack("<II", 0, 1)),  # children that don't follow their parent
-    (24 + 28, struct.pack("<II", 11, 1)),  # children past the last chunk
-    (24 + 28, struct.pack("<II", 2**32 - 1, 2)),
-    (24 + 22, b"\x01"),                   # a replace chunk, whose points aren't in the core streams
+    (24 + 22, b"\x01"),                   # an entry that isn't a core chunk, so its points are missing
+    (24 + 4, b"\xff\xff\x7f"),            # a box whose min is above its max
 ])
 def test_an_index_that_does_not_describe_the_file_is_ignored(offset, value):
     data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
@@ -271,6 +269,48 @@ def test_longer_entries_and_trailing_bytes_are_skipped():
     toc_offset = 32 + len(record)
     rewritten = data[:16] + struct.pack("<I", toc_offset) + data[20:32] + record + data[40 + len(payload):]
     assert spz.load_chunk_index(rewritten) == spz.load_chunk_index(data)
+
+
+def test_a_chunk_without_points_voids_the_index():
+    data = spz.chunk_spz_as(_save(_make_cloud(300)), list(range(300)), [100, 200])
+    # Moving a chunk's points to its neighbour keeps every sum, so only the count rule catches it.
+    moved = _with_index_bytes(_with_index_bytes(data, 24, struct.pack("<I", 0)), 24 + 60, struct.pack("<I", 300))
+    assert spz.load_chunk_index(moved) is None
+
+
+def test_reserved_fields_are_ignored():
+    data = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    index = spz.load_chunk_index(data)
+    changed = data
+    for offset, value in [(8, struct.pack("<I", 99)), (16, struct.pack("<Q", 2**60)),
+                          (24 + 24, struct.pack("<fII", float("nan"), 7, 9))]:
+        changed = _with_index_bytes(changed, offset, value)
+    assert spz.load_chunk_index(changed) == index
+
+
+def test_an_index_that_is_not_the_first_record_is_ignored():
+    data = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    info = _parse(data)
+    index_record = data[32:40 + len(info["records"][0][1])]
+    other = struct.pack("<II", 0x7E570001, 4) + b"\0" * 4
+    toc_offset = 32 + len(other) + len(index_record)
+    moved = data[:16] + struct.pack("<I", toc_offset) + data[20:32] + other + index_record + \
+        data[32 + len(index_record):]
+    assert spz.load_chunk_index(moved) is None
+    np.testing.assert_array_equal(_rows(spz.load_spz_from_buffer(moved)), _rows(spz.load_spz_from_buffer(data)))
+
+
+def test_max_scale_bounds_the_scales_of_each_chunk():
+    cloud = _make_cloud(1050)
+    data = spz.chunk_spz(_save(cloud), 100)
+    loaded = spz.load_spz_from_buffer(data)
+    # Scales are stored as round((log scale + 10) * 16).
+    stored = np.round((np.asarray(loaded.scales).reshape(-1, 3) + 10.0) * 16.0).astype(int)
+    start = 0
+    for chunk in spz.load_chunk_index(data)["chunks"]:
+        assert chunk["max_scale"] == stored[start:start + chunk["count"]].max()
+        start += chunk["count"]
+    assert start == 1050
 
 
 def test_flag_bits_the_reader_does_not_know_keep_the_index():
