@@ -27,11 +27,13 @@ SOFTWARE.
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "splat-types.h"
 #ifdef SPZ_BUILD_EXTENSIONS
+#include "chunk-index-niantic.h"
 #include "splat-extensions.h"
 #endif
 
@@ -145,8 +147,13 @@ struct PackOptions {
   uint8_t shRestBits = DEFAULT_SH_REST_BITS;  // Bits for SH degree 2+ coefficients
 };
 
+// Options for loadSpz, or for loadSpzPacked followed by unpackGaussians.
 struct UnpackOptions {
   CoordinateSystem to = CoordinateSystem::UNSPECIFIED;
+
+  // Custom attributes to decode, by name; std::nullopt decodes all. None by default, since their
+  // memory scales with point count. Use std::nullopt when loading to re-save, or they are lost.
+  std::optional<std::vector<std::string>> customAttributes = std::vector<std::string>{};
 };
 
 // Structure for PLY extra elements (non-vertex elements)
@@ -164,14 +171,40 @@ bool saveSpz(
 // Loads Gaussian splat from a vector of bytes in packed format.
 GaussianCloud loadSpz(const std::vector<uint8_t> &data, const UnpackOptions &options);
 
-// Loads Gaussian splat from a file / byte pointer / vector in packed format.
+// Loads Gaussian splat from a file / byte pointer / vector in packed format, without custom
+// attributes.
 PackedGaussians loadSpzPacked(const std::string &filename);
 PackedGaussians loadSpzPacked(const uint8_t *data, size_t size);
 PackedGaussians loadSpzPacked(const std::vector<uint8_t> &data);
 
+// As above, decoding the custom attributes options selects.
+PackedGaussians loadSpzPacked(const uint8_t *data, size_t size, const UnpackOptions &options);
+
 // Saves Gaussian splat in packed format to a file
 bool saveSpz(
   const GaussianCloud &gaussians, const PackOptions &options, const std::string &filename);
+
+#ifdef SPZ_BUILD_EXTENSIONS
+// Saves a version 3 or 4 cloud as a chunked version 4 file, without repacking it: chunk i is the
+// next chunkCounts[i] points, each core stream is one zstd frame per chunk, and an
+// SPZ_NIANTIC_chunk_index record lists the chunks' boxes and frames. A version 4 reader that
+// decodes every zstd frame of a stream, as this library does, loads the file as an ordinary one.
+// The counts must be positive and sum to packed.numPoints, and the
+// points of each chunk must be in Z-order: arrange them with orderSpatially or orderInChunks
+// (chunk-layout.h). chunkFlags, if not empty, gives each chunk's flags in the index: 0 or
+// SpzChunkIndex::kFlagStragglers.
+bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
+                    std::vector<uint8_t> *output, const std::vector<uint8_t> &chunkFlags = {});
+bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &chunkCounts,
+                    const std::string &filename, const std::vector<uint8_t> &chunkFlags = {});
+
+// Reads the chunk index of a version 4 file from its first bytes: data must hold the header, the
+// extension zone and the TOC (tocByteOffset + 16 * numStreams bytes, both in the 32-byte header),
+// and need not hold the streams. Returns std::nullopt if the file isn't chunked, if data is
+// shorter than that, or (after logging) if its index doesn't match its streams; load it whole
+// then.
+std::optional<SpzChunkIndex> loadSpzChunkIndex(const uint8_t *data, size_t size);
+#endif
 
 // Loads Gaussian splat from a file in packed format
 GaussianCloud loadSpz(const std::string &filename, const UnpackOptions &o);
@@ -186,6 +219,9 @@ bool saveSplatToPly(
 // Loads Gaussian splat data in .ply format
 GaussianCloud loadSplatFromPly(const std::string &filename, const UnpackOptions &options);
 
+// Writes packed in the legacy (version 1-3) uncompressed layout. Extensions whose data needs
+// extension frames (e.g. custom attributes) can't be stored there and are skipped, with an error
+// logged; use saveSpz with version 4 to keep them.
 void serializePackedGaussians(const PackedGaussians &packed, std::ostream *out);
 
 bool compressGzipped(const uint8_t *data, size_t size, std::vector<uint8_t> *out);
