@@ -1097,14 +1097,18 @@ bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &c
   }
   // Version 3 packs points as version 4 does, so its clouds are saved as they are.
   // Sizes are checked in size_t: clouds past 238M points overflow 32-bit byte counts.
-  if (packed.version < 3 || packed.version > LATEST_SPZ_HEADER_VERSION || numPoints == 0 ||
-      total != numPoints ||
+  if (packed.version < 3 || packed.version > LATEST_SPZ_HEADER_VERSION) {
+    SpzLog("[SPZ ERROR] saveSpzChunked: needs a version 3 or 4 cloud, and this one is version %d",
+           static_cast<int>(packed.version));
+    return false;
+  }
+  if (numPoints == 0 || total != numPoints ||
       packed.positions.size() != numPoints * 9 || packed.alphas.size() != numPoints ||
       packed.colors.size() != numPoints * 3 || packed.scales.size() != numPoints * 3 ||
       packed.rotations.size() != numPoints * 4 ||
       packed.sh.size() != numPoints * static_cast<size_t>(dimForDegree(packed.shDegree)) * 3) {
-    SpzLog("[SPZ ERROR] saveSpzChunked: needs a version 3 or 4 cloud whose buffers and chunk counts "
-           "match its %zu points", numPoints);
+    SpzLog("[SPZ ERROR] saveSpzChunked: the cloud's buffers and chunk counts must match its %zu "
+           "points", numPoints);
     return false;
   }
   if (!chunkFlags.empty() &&

@@ -111,13 +111,27 @@ def test_index_accounts_for_every_point_and_frame():
         assert uncompressed % info["num_points"] == 0
 
 
-def test_every_chunk_frame_starts_a_zstd_frame():
+def _frame_content_size(data, at):
+    """Frame_Content_Size of the zstd frame at `at` (RFC 8878, 3.1.1.1), or None if it has none."""
+    assert struct.unpack_from("<I", data, at)[0] == ZSTD_MAGIC
+    descriptor = data[at + 4]
+    fcs_flag, single_segment, dict_flag = descriptor >> 6, (descriptor >> 5) & 1, descriptor & 3
+    pos = at + 5 + (0 if single_segment else 1) + (0, 1, 2, 4)[dict_flag]
+    size = (1 if single_segment else 0, 2, 4, 8)[fcs_flag]
+    if size == 0:
+        return None
+    value = int.from_bytes(data[pos:pos + size], "little")
+    return value + 256 if size == 2 else value
+
+
+def test_every_chunk_frame_is_a_zstd_frame_that_records_its_decoded_size():
     data = spz.chunk_spz(_save(_make_cloud(1050)), 100)
     info = _parse(data)
     offsets = list(info["starts"])
     for chunk in _index(info)["chunks"]:
         for s, size in enumerate(chunk["sizes"]):
-            assert struct.unpack_from("<I", data, offsets[s])[0] == ZSTD_MAGIC
+            bytes_per_point = info["toc"][s][1] // info["num_points"]
+            assert _frame_content_size(data, offsets[s]) == chunk["count"] * bytes_per_point
             offsets[s] += size
     assert offsets == info["starts"][1:] + [info["end"]] and info["end"] == len(data)
 
@@ -397,7 +411,7 @@ def test_points_with_the_same_key_keep_their_order():
     (list(range(300)), [100, 100], []),             # chunks that don't hold every point
     (list(range(300)), [300, 0], []),               # an empty chunk
     (list(range(300)), [100, 200], [0]),            # flags for some chunks only
-    (list(range(300)), [100, 200], [1, 0]),         # a replace chunk, which only a hierarchy has
+    (list(range(300)), [100, 200], [1, 0]),         # NOT_CORE, which version 1 writers never set
 ])
 def test_chunks_that_do_not_fit_the_cloud_are_refused(order, counts, flags):
     with pytest.raises(RuntimeError):

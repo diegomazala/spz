@@ -72,7 +72,8 @@ struct SpzChunkIndex {
 inline int32_t packedCoordinate(const uint8_t* positions, size_t i, int axis) {
   const uint8_t* p = positions + i * 9 + static_cast<size_t>(axis) * 3;
   const uint32_t bits = uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16);
-  return static_cast<int32_t>(bits << 8) >> 8;
+  const int32_t value = static_cast<int32_t>(bits);
+  return (value & 0x800000) ? value - 0x1000000 : value;  // sign extension
 }
 
 // Returns the index of a file: chunk c holds the next counts[c] points of positions and scales

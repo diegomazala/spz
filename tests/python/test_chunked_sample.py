@@ -6,6 +6,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import spz
 
@@ -56,9 +57,14 @@ def test_sample_streams_are_one_zstd_frame_per_chunk():
 
 def test_sample_is_what_the_library_writes():
     if not hasattr(spz, "chunk_spz_as"):
-        return  # a build without extension support reads the sample but can't write one
+        pytest.skip("a build without extension support reads the sample but can't write one")
     plain = spz.save_spz_to_buffer(_source_cloud(), spz.PackOptions())
-    assert spz.chunk_spz_as(plain, list(range(sum(COUNTS))), COUNTS, FLAGS) == SAMPLE.read_bytes()
-    index = spz.load_chunk_index(SAMPLE.read_bytes())
-    assert [c["count"] for c in index["chunks"]] == COUNTS
-    assert [c["flags"] for c in index["chunks"]] == FLAGS
+    written = spz.chunk_spz_as(plain, list(range(sum(COUNTS))), COUNTS, FLAGS)
+    # Compared by index and by points, not by bytes: zstd's output differs between its versions.
+    index, sample = spz.load_chunk_index(written), spz.load_chunk_index(SAMPLE.read_bytes())
+    assert [c["count"] for c in sample["chunks"]] == COUNTS
+    assert [c["flags"] for c in sample["chunks"]] == FLAGS
+    for key in ("count", "min", "max", "flags", "max_scale"):
+        assert [c[key] for c in index["chunks"]] == [c[key] for c in sample["chunks"]]
+    np.testing.assert_array_equal(_rows(spz.load_spz_from_buffer(written)),
+                                  _rows(spz.load_spz(str(SAMPLE))))

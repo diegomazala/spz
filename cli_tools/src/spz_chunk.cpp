@@ -44,6 +44,12 @@ int main(int argc, char *argv[]) {
         std::cerr << "Error: unable to load " << argv[1] << std::endl;
         return 1;
     }
+    if (packed.version < 3) {
+        std::cerr << "Error: " << argv[1] << " is a version " << packed.version
+                  << " file; chunked files need version 3 or 4 input. Save it as version 4 first."
+                  << std::endl;
+        return 1;
+    }
 
     const std::vector<int32_t> counts = spz::orderSpatially(&packed, chunkPoints);
     if (counts.empty() || !spz::saveSpzChunked(packed, counts, argv[2])) {
