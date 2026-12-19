@@ -36,7 +36,7 @@ if(NOT SPZ_USE_EMSCRIPTEN_ZLIB)
     include(FetchContent)
     FetchContent_Declare(
       zlib
-      URL https://zlib.net/zlib-1.3.2.tar.gz
+      URL https://zlib.net/fossils/zlib-1.3.2.tar.gz
       URL_HASH SHA256=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
     )
     FetchContent_MakeAvailable(zlib)
@@ -78,6 +78,7 @@ set(spz_sources
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cc/load-spz.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cc/splat-c-types.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cc/splat-types.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cc/zstd-batch.cc"
 )
 
 set(spz_headers
@@ -91,11 +92,21 @@ if(SPZ_BUILD_EXTENSIONS)
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/splat-extensions.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/safe-orbit-camera-adobe.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/coordinate-system-adobe.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/georeference-niantic.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/custom-attribute-niantic.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/extension-frames.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/quantized-planes.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/chunk-index-niantic.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/chunk-layout.cc"
   )
   list(APPEND spz_headers
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/chunk-index-niantic.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/chunk-layout.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/splat-extensions.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/safe-orbit-camera-adobe.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/coordinate-system-adobe.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/georeference-niantic.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/extensions/cc/custom-attribute-niantic.h"
   )
 endif()
 
@@ -283,6 +294,19 @@ if(SPZ_BUILD_TOOLS)
   install(TARGETS ply_to_spz spz_to_ply spz_info
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   )
+
+  if(SPZ_BUILD_EXTENSIONS)
+    add_executable(spz_chunk cli_tools/src/spz_chunk.cpp)
+    target_link_libraries(spz_chunk PRIVATE spz)
+    target_include_directories(spz_chunk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(spz_chunk PROPERTIES
+      CXX_STANDARD ${SPZ_CXX}
+      CXX_STANDARD_REQUIRED ON
+    )
+    install(TARGETS spz_chunk
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+  endif()
 endif()
 
 # --- Python Bindings (nanobind) ---
