@@ -73,7 +73,9 @@ struct SpzParsedExtension {
 };
 
 // Reads every record from an extension zone (defined in splat-extensions.cc, next to the parsers).
-void readExtensionRecords(std::istream& is, std::vector<SpzParsedExtension>& out);
+// The types of the records it has no parser for, and so skips, are appended to unknownTypes if set.
+void readExtensionRecords(std::istream& is, std::vector<SpzParsedExtension>& out,
+                          std::vector<uint32_t>* unknownTypes = nullptr);
 
 // Built-in parsers for framed records, called by readExtensionRecords with a record's payload (the
 // bytes after type and byteLength). Each returns std::nullopt (after logging why) if the payload is

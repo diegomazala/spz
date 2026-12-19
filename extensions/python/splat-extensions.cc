@@ -227,6 +227,25 @@ void register_extensions(nb::module_& m) {
           "file, as long as it holds the header, the extension records and the table of contents. "
           "flags come back as stored: an entry with bit 0 (NOT_CORE) set is not a chunk of the "
           "core streams and must be left out of point counts and frame offsets.");
+    m.def("check_chunk_index",
+          [](const nb::bytes& data) {
+              const auto* bytes = reinterpret_cast<const uint8_t*>(data.c_str());
+              return spz::checkSpzChunkIndex(bytes, data.size(),
+                                             spz::loadSpzPacked(bytes, data.size()));
+          },
+          nb::arg("data"),
+          "Checks the chunk index of version 4 SPZ bytes against the rules for writers that "
+          "load_chunk_index leaves unchecked because readers ignore them: the flag bits, each "
+          "chunk's max_scale and the reserved fields. Returns an empty string if the index "
+          "follows them, and else the rule it breaks.");
+    m.def("unknown_extension_types",
+          [](const nb::bytes& data) {
+              return spz::unknownSpzExtensionTypes(
+                  reinterpret_cast<const uint8_t*>(data.c_str()), data.size());
+          },
+          nb::arg("data"),
+          "Returns the types of the extension records of version 4 SPZ bytes that this build has "
+          "no reader for, which a load skips and a save of the loaded cloud drops.");
 }
 
 // Register extension-related properties for GaussianCloud

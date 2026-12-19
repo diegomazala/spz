@@ -333,6 +333,53 @@ def test_flag_bits_the_reader_does_not_know_keep_the_index():
     assert [c["flags"] for c in index["chunks"]] == [0x82, 0, 0]
 
 
+def test_an_index_this_library_wrote_follows_the_rules_for_writers():
+    plain = _save(_make_cloud(1050))
+    assert spz.check_chunk_index(spz.chunk_spz(plain, 100)) == ""
+    flagged = spz.chunk_spz_as(plain, list(range(1050)), [600, 450], [0, 2])
+    assert spz.check_chunk_index(flagged) == ""
+
+
+# Offsets into the payload: a 24-byte head, then entries of 60 bytes at six streams.
+@pytest.mark.parametrize("offset, value, rule", [
+    (8, struct.pack("<I", 99), "reserved"),             # rootCount
+    (16, struct.pack("<Q", 1), "reserved"),             # extraOffset
+    (24 + 60 + 24, struct.pack("<f", 1.0), "reserved"), # the second entry's error
+    (24 + 60 + 28, struct.pack("<I", 1), "reserved"),   # firstChild
+    (24 + 60 + 32, struct.pack("<I", 1), "reserved"),   # childCount
+    (24 + 60 + 22, b"\x80", "chunk 1 sets a flag bit"),
+    (24 + 60 + 23, b"\xff", "chunk 1 doesn't record its largest scale"),
+])
+def test_an_index_that_breaks_a_rule_for_writers_is_named(offset, value, rule):
+    data = _with_index_bytes(spz.chunk_spz(_save(_make_cloud(300)), 100), offset, value)
+    # Readers ignore these fields, so the index is still read.
+    assert spz.load_chunk_index(data) is not None
+    assert rule in spz.check_chunk_index(data)
+
+
+def test_a_file_without_a_usable_index_does_not_pass_the_check():
+    assert "no chunk index" in spz.check_chunk_index(_save(_make_cloud(300)))
+    chunked = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    # NOT_CORE takes the first chunk's points out of the count, which voids the index.
+    assert "no chunk index" in spz.check_chunk_index(_with_index_bytes(chunked, 24 + 22, b"\x01"))
+
+
+def test_records_of_types_the_library_cannot_read_are_reported():
+    data = spz.chunk_spz(_save(_make_cloud(300)), 100)
+    assert spz.unknown_extension_types(data) == []
+    assert spz.unknown_extension_types(_save(_make_cloud(300))) == []
+    assert spz.unknown_extension_types(_save(_make_cloud(300), version=3)) == []
+    assert spz.unknown_extension_types(b"") == []
+
+    # Append two records to the extension zone, which ends at the table of contents.
+    toc_offset = HEADER.unpack_from(data)[7]
+    others = struct.pack("<II", 0x7E570001, 4) + b"\0" * 4 + struct.pack("<II", 0x7E570002, 0)
+    tagged = data[:16] + struct.pack("<I", toc_offset + len(others)) + data[20:toc_offset] + others + \
+        data[toc_offset:]
+    assert spz.unknown_extension_types(tagged) == [0x7E570001, 0x7E570002]
+    assert spz.load_chunk_index(tagged) == spz.load_chunk_index(data)
+
+
 def _point_rows(data):
     cloud = spz.load_spz_from_buffer(data)
     return np.hstack([np.asarray(getattr(cloud, f)).reshape(cloud.num_points, -1) for f in FIELDS])

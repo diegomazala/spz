@@ -172,4 +172,37 @@ std::optional<SpzChunkIndex> findChunkIndex(const uint8_t* zone, size_t zoneSize
   return parseChunkIndex(zone + kRecordHeadBytes, byteLength);
 }
 
+std::string brokenChunkIndexRule(const uint8_t* zone, size_t zoneSize, const uint8_t* scales,
+                                 size_t numPoints) {
+  const std::optional<SpzChunkIndex> index = findChunkIndex(zone, zoneSize);
+  if (!index) return "the extension zone doesn't open with a chunk index this reader can use";
+  for (size_t c = 0; c < index->chunks.size(); c++) {
+    if (index->chunks[c].flags & ~SpzChunkIndex::kFlagStragglers) {
+      return "chunk " + std::to_string(c) + " sets a flag bit no version 1 writer sets";
+    }
+  }
+  size_t first = 0;
+  for (size_t c = 0; c < index->chunks.size(); c++) {
+    const SpzChunk& chunk = index->chunks[c];
+    if (chunk.count > numPoints - first) return "the chunks hold more points than the cloud";
+    if (*std::max_element(scales + first * 3, scales + (first + chunk.count) * 3) != chunk.maxScale) {
+      return "chunk " + std::to_string(c) + " doesn't record its largest scale byte";
+    }
+    first += chunk.count;
+  }
+  // findChunkIndex has checked that the head and every entry lie inside the record.
+  const uint8_t* payload = zone + 2 * sizeof(uint32_t);
+  const size_t entryBytes = readAt<uint16_t>(payload + 2);
+  bool reserved = readAt<uint32_t>(payload + 8) == index->chunks.size() &&  // rootCount
+                  readAt<uint64_t>(payload + 16) == 0;                      // extraOffset
+  for (size_t c = 0; reserved && c < index->chunks.size(); c++) {
+    const uint8_t* e = payload + kHeadBytes + c * entryBytes;
+    // error (compared as bits, so -0.0 and NaN count as changed), firstChild and childCount.
+    reserved = readAt<uint32_t>(e + 24) == 0 && readAt<uint32_t>(e + 28) == 0 &&
+               readAt<uint32_t>(e + 32) == 0;
+  }
+  if (!reserved) return "a reserved field of the chunk index doesn't hold its fixed value";
+  return "";
+}
+
 }  // namespace spz

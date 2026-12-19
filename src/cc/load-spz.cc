@@ -1181,6 +1181,34 @@ std::optional<SpzChunkIndex> loadSpzChunkIndex(const uint8_t *data, size_t size)
   }
   return index;
 }
+
+std::string checkSpzChunkIndex(const uint8_t *data, size_t size, const PackedGaussians &packed) {
+  if (!loadSpzChunkIndex(data, size)) return "the file has no chunk index that matches its streams";
+  NgspFileHeader header;
+  std::memcpy(&header, data, sizeof(header));
+  const size_t numPoints = static_cast<size_t>(header.numPoints);
+  if (packed.numPoints != header.numPoints || packed.scales.size() != numPoints * 3) {
+    return "the cloud isn't the one the file holds";
+  }
+  return brokenChunkIndexRule(data + sizeof(header), header.tocByteOffset - sizeof(header),
+                              packed.scales.data(), numPoints);
+}
+
+std::vector<uint32_t> unknownSpzExtensionTypes(const uint8_t *data, size_t size) {
+  std::vector<uint32_t> unknownTypes;
+  NgspFileHeader header;
+  if (size < sizeof(header)) return unknownTypes;
+  std::memcpy(&header, data, sizeof(header));
+  if (header.magic != NGSP_MAGIC || header.version != LATEST_SPZ_HEADER_VERSION ||
+      !hasExtensionZone(header, size)) {
+    return unknownTypes;
+  }
+  std::istringstream zone(std::string(reinterpret_cast<const char *>(data + sizeof(header)),
+                                      header.tocByteOffset - sizeof(header)));
+  std::vector<SpzParsedExtension> parsed;
+  readExtensionRecords(zone, parsed, &unknownTypes);
+  return unknownTypes;
+}
 #endif
 
 PackedGaussians loadSpzPacked(const uint8_t *data, size_t size, const UnpackOptions &options) {

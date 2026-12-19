@@ -51,7 +51,8 @@ using detail::remainingBytes;
 
 // Extension stream format: [u32 type][u32 byteLength][payload...] per record, until EOF.
 // Unknown types are skipped by advancing byteLength bytes so multiple vendors can coexist.
-bool tryParseExtension(std::istream& is, std::vector<SpzParsedExtension>& out) {
+bool tryParseExtension(std::istream& is, std::vector<SpzParsedExtension>& out,
+                       std::vector<uint32_t>* unknownTypes) {
   uint32_t type_u32{};
   if (!readExact(is, type_u32))
     return false;  // EOF or short read -> stop
@@ -120,6 +121,8 @@ bool tryParseExtension(std::istream& is, std::vector<SpzParsedExtension>& out) {
       // Unknown type: skip payload and continue
       SpzLog("[SPZ WARNING] Unknown extension type 0x%08x (%u bytes) was skipped — loaded data may be incorrect",
              static_cast<unsigned>(type_u32), static_cast<unsigned>(byteLength));
+      if (unknownTypes)
+        unknownTypes->push_back(type_u32);
       if (byteLength > 0)
         is.ignore(static_cast<std::streamsize>(byteLength));
       return true;
@@ -166,8 +169,9 @@ bool isKnownPlyExtensionElement(const std::string& elementName) {
   return getKnownPlyExtensionElementNames().count(elementName) != 0;
 }
 
-void readExtensionRecords(std::istream& is, std::vector<SpzParsedExtension>& out) {
-  while (tryParseExtension(is, out));
+void readExtensionRecords(std::istream& is, std::vector<SpzParsedExtension>& out,
+                          std::vector<uint32_t>* unknownTypes) {
+  while (tryParseExtension(is, out, unknownTypes));
 
   // Stopped because there are no more extension records (EOF). Clear stream state
   // so the caller does not treat expected end-of-extensions as a read error.

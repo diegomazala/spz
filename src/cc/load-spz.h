@@ -204,6 +204,20 @@ bool saveSpzChunked(const PackedGaussians &packed, const std::vector<int32_t> &c
 // shorter than that, or (after logging) if its index doesn't match its streams; load it whole
 // then.
 std::optional<SpzChunkIndex> loadSpzChunkIndex(const uint8_t *data, size_t size);
+
+// Checks the chunk index of a version 4 file against the rules for writers that loadSpzChunkIndex
+// leaves unchecked because readers ignore them: the flag bits, each chunk's maxScale and the
+// reserved fields. packed is the file's cloud as loadSpzPacked returns it. Returns an empty string
+// if the index follows them, and else what is wrong: the rule it breaks, or that the file has no
+// index loadSpzChunkIndex accepts. The order of a chunk's points is chunksAreInZOrder's to check
+// (chunk-layout.h).
+std::string checkSpzChunkIndex(const uint8_t *data, size_t size, const PackedGaussians &packed);
+
+// The types of the extension records of a version 4 file that this build has no reader for, in
+// file order. A load skips them with a warning, so a tool that saves the loaded cloud drops them.
+// data must hold the header and the extension zone. Empty too for bytes that aren't a version 4
+// file.
+std::vector<uint32_t> unknownSpzExtensionTypes(const uint8_t *data, size_t size);
 #endif
 
 // Loads Gaussian splat from a file in packed format

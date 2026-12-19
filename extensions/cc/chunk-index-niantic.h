@@ -94,6 +94,14 @@ std::string chunkIndexRecord(const SpzChunkIndex& index);
 // feature this reader doesn't know.
 std::optional<SpzChunkIndex> findChunkIndex(const uint8_t* zone, size_t zoneSize);
 
+// The rule for writers that the chunk index of an extension zone breaks, among those findChunkIndex
+// leaves unchecked because readers ignore them: a flag bit no version 1 writer sets, a maxScale
+// that isn't the largest byte of the chunk's scales, or a reserved field off its fixed value.
+// scales holds 3 bytes for each of numPoints points, the chunks' points in order. Returns an empty
+// string if the index breaks none of them.
+std::string brokenChunkIndexRule(const uint8_t* zone, size_t zoneSize, const uint8_t* scales,
+                                 size_t numPoints);
+
 }  // namespace spz
 
 #endif  // SPZ_CHUNK_INDEX_NIANTIC_H_
