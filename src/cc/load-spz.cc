@@ -167,15 +167,23 @@ bool decompressGzippedImpl(
   const uint8_t *compressed, size_t size, int32_t windowSize, std::vector<uint8_t> *out) {
   std::vector<uint8_t> buffer(8192);
   z_stream stream = {};
-  stream.next_in = const_cast<Bytef *>(compressed);
-  stream.avail_in = size;
   if (inflateInit2(&stream, windowSize) != Z_OK) {
     return false;
   }
   out->clear();
   out->reserve(size * 3);
+  const uint8_t *nextIn = compressed;
+  size_t remaining = size;
   bool success = false;
   while (true) {
+    if (stream.avail_in == 0 && remaining > 0) {
+      // avail_in is 32-bit: feed inputs over 4 GiB in chunks.
+      const uInt chunk = static_cast<uInt>(std::min<size_t>(remaining, std::numeric_limits<uInt>::max()));
+      stream.next_in = const_cast<Bytef *>(nextIn);
+      stream.avail_in = chunk;
+      nextIn += chunk;
+      remaining -= chunk;
+    }
     stream.next_out = buffer.data();
     stream.avail_out = buffer.size();
     int32_t res = inflate(&stream, Z_NO_FLUSH);
@@ -232,13 +240,21 @@ bool compressGzipped(const uint8_t *data, size_t size, std::vector<uint8_t> *out
   }
   out->clear();
   out->reserve(size / 4);
-  stream.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(data));
-  stream.avail_in = static_cast<uInt>(size);
+  const uint8_t *nextIn = data;
+  size_t remaining = size;
   bool success = false;
   while (true) {
+    if (stream.avail_in == 0 && remaining > 0) {
+      // avail_in is 32-bit: feed inputs over 4 GiB in chunks.
+      const uInt chunk = static_cast<uInt>(std::min<size_t>(remaining, std::numeric_limits<uInt>::max()));
+      stream.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(nextIn));
+      stream.avail_in = chunk;
+      nextIn += chunk;
+      remaining -= chunk;
+    }
     stream.next_out = buffer.data();
     stream.avail_out = static_cast<uInt>(buffer.size());
-    int32_t res = deflate(&stream, Z_FINISH);
+    int32_t res = deflate(&stream, remaining == 0 ? Z_FINISH : Z_NO_FLUSH);
     if (res != Z_OK && res != Z_STREAM_END) {
       break;
     }
