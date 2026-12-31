@@ -34,6 +34,7 @@ SOFTWARE.
 #endif
 
 #include <zlib.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +46,7 @@ SOFTWARE.
 #include <optional>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace spz {
@@ -63,7 +65,7 @@ uint8_t quantizeSH(float x, int32_t bucketSize) {
 float sigmoid(float x) { return 1 / (1 + std::exp(-x)); }
 
 template <typename T>
-size_t countBytes(std::vector<T> vec) {
+size_t countBytes(const std::vector<T> &vec) {
   return vec.size() * sizeof(vec[0]);
 }
 
@@ -165,7 +167,7 @@ struct LegacyPackedGaussiansHeader {
 
 bool decompressGzippedImpl(
   const uint8_t *compressed, size_t size, int32_t windowSize, std::vector<uint8_t> *out) {
-  std::vector<uint8_t> buffer(8192);
+  std::vector<uint8_t> buffer(1 << 16);
   z_stream stream = {};
   if (inflateInit2(&stream, windowSize) != Z_OK) {
     return false;
@@ -231,41 +233,69 @@ struct membuf : std::streambuf {
 
 }  // namespace
 
-bool compressGzipped(const uint8_t *data, size_t size, std::vector<uint8_t> *out) {
-  std::vector<uint8_t> buffer(8192);
+namespace {
+// Consecutive bytes of a gzip member and the zlib strategy that suits them.
+struct GzipPart {
+  ByteSpan bytes;
+  int strategy = Z_DEFAULT_STRATEGY;
+};
+
+// Compresses the parts, one after the other, into one gzip member.
+bool compressGzipParts(const std::vector<GzipPart> &parts, int level, int memLevel,
+                       std::vector<uint8_t> *out) {
+  std::vector<uint8_t> buffer(1 << 16);
+  int strategy = parts.empty() ? Z_DEFAULT_STRATEGY : parts.front().strategy;
   z_stream stream = {};
-  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 9, Z_DEFAULT_STRATEGY)
-      != Z_OK) {
+  if (deflateInit2(&stream, level, Z_DEFLATED, 16 + MAX_WBITS, memLevel, strategy) != Z_OK) {
     return false;
   }
+  size_t size = 0;
+  for (const GzipPart &part : parts) size += part.bytes.size;
   out->clear();
-  out->reserve(size / 4);
-  const uint8_t *nextIn = data;
-  size_t remaining = size;
-  bool success = false;
-  while (true) {
-    if (stream.avail_in == 0 && remaining > 0) {
-      // avail_in is 32-bit: feed inputs over 4 GiB in chunks.
-      const uInt chunk = static_cast<uInt>(std::min<size_t>(remaining, std::numeric_limits<uInt>::max()));
-      stream.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(nextIn));
-      stream.avail_in = chunk;
-      nextIn += chunk;
-      remaining -= chunk;
-    }
+  out->reserve(size / 2);
+  const auto step = [&](const auto &call) {
     stream.next_out = buffer.data();
     stream.avail_out = static_cast<uInt>(buffer.size());
-    int32_t res = deflate(&stream, remaining == 0 ? Z_FINISH : Z_NO_FLUSH);
-    if (res != Z_OK && res != Z_STREAM_END) {
-      break;
-    }
+    const int res = call();
     out->insert(out->end(), buffer.data(), buffer.data() + buffer.size() - stream.avail_out);
-    if (res == Z_STREAM_END) {
-      success = true;
-      break;
+    return res;
+  };
+  int res = Z_OK;
+  for (const GzipPart &part : parts) {
+    if (part.bytes.size == 0) continue;
+    if (part.strategy != strategy) {
+      strategy = part.strategy;
+      // Z_BUF_ERROR: the output buffer filled up before the pending block was flushed.
+      do {
+        res = step([&] { return deflateParams(&stream, level, strategy); });
+      } while (res == Z_BUF_ERROR);
+      if (res != Z_OK) break;
     }
+    const uint8_t *nextIn = part.bytes.data;
+    size_t remaining = part.bytes.size;
+    while (res == Z_OK && (remaining > 0 || stream.avail_in > 0)) {
+      if (stream.avail_in == 0) {
+        // avail_in is 32-bit: feed inputs over 4 GiB in chunks.
+        const uInt chunk = static_cast<uInt>(std::min<size_t>(remaining, std::numeric_limits<uInt>::max()));
+        stream.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(nextIn));
+        stream.avail_in = chunk;
+        nextIn += chunk;
+        remaining -= chunk;
+      }
+      res = step([&] { return deflate(&stream, Z_NO_FLUSH); });
+    }
+    if (res != Z_OK) break;
+  }
+  while (res == Z_OK) {
+    res = step([&] { return deflate(&stream, Z_FINISH); });
   }
   deflateEnd(&stream);
-  return success;
+  return res == Z_STREAM_END;
+}
+}  // namespace
+
+bool compressGzipped(const uint8_t *data, size_t size, std::vector<uint8_t> *out) {
+  return compressGzipParts({{{data, size}, Z_DEFAULT_STRATEGY}}, Z_DEFAULT_COMPRESSION, 9, out);
 }
 
 // Backward compatibility function for version 2. In version 2, rotations are represented as the
@@ -648,7 +678,10 @@ GaussianCloud unpackGaussians(const PackedGaussians &packed, const UnpackOptions
   return result;
 }
 
-void serializePackedGaussians(const PackedGaussians &packed, std::ostream *out) {
+namespace {
+// The records after the streams of a version 1-3 file, framed ones left out, and the file's header.
+std::pair<LegacyPackedGaussiansHeader, std::string> legacyHeaderAndExtensions(
+  const PackedGaussians &packed) {
   // Serialized first so the flag reflects what was written: framed records are skipped.
   std::string extensionData;
 #ifdef SPZ_BUILD_EXTENSIONS
@@ -664,18 +697,44 @@ void serializePackedGaussians(const PackedGaussians &packed, std::ostream *out) 
   header.fractionalBits = static_cast<uint8_t>(packed.fractionalBits);
   header.flags = static_cast<uint8_t>((packed.antialiased ? FlagAntialiased : 0) |
                                       (extensionData.empty() ? 0 : FlagHasExtensions));
+  return {header, std::move(extensionData)};
+}
+}  // namespace
+
+void serializePackedGaussians(const PackedGaussians &packed, std::ostream *out) {
+  const auto [header, extensionData] = legacyHeaderAndExtensions(packed);
   out->write(reinterpret_cast<const char *>(&header), sizeof(header));
 
-  out->write(reinterpret_cast<const char *>(packed.positions.data()), countBytes(packed.positions));
-  out->write(reinterpret_cast<const char *>(packed.alphas.data()), countBytes(packed.alphas));
-  out->write(reinterpret_cast<const char *>(packed.colors.data()), countBytes(packed.colors));
-  out->write(reinterpret_cast<const char *>(packed.scales.data()), countBytes(packed.scales));
-  out->write(reinterpret_cast<const char *>(packed.rotations.data()), countBytes(packed.rotations));
-  out->write(reinterpret_cast<const char *>(packed.sh.data()), countBytes(packed.sh));
+  for (auto attr : kAllSplatAttributes) {
+    const auto &v = packedBuffer(packed, attr);
+    out->write(reinterpret_cast<const char *>(v.data()), countBytes(v));
+  }
 
   // Write extensions at the end
   out->write(extensionData.data(), static_cast<std::streamsize>(extensionData.size()));
 }
+
+namespace {
+// The gzip member of a version 1-3 file. String matching finds next to nothing in the streams
+// after the positions, and its rare long matches cost more bits than plain Huffman codes.
+bool compressLegacy(const PackedGaussians &packed, std::vector<uint8_t> *out) {
+  constexpr int kLevel = 2;     // of the positions; the other strategies have no levels
+  constexpr int kMemLevel = 7;  // blocks of 8,192 symbols, each with its own codes
+  const auto [header, extensionData] = legacyHeaderAndExtensions(packed);
+  std::vector<GzipPart> parts;
+  parts.push_back({{reinterpret_cast<const uint8_t *>(&header), sizeof(header)}, Z_DEFAULT_STRATEGY});
+  for (auto attr : kAllSplatAttributes) {
+    const auto &v = packedBuffer(packed, attr);
+    const int strategy = attr == SplatAttribute::Positions ? Z_DEFAULT_STRATEGY
+                       : attr == SplatAttribute::Scales || attr == SplatAttribute::Sh ? Z_RLE
+                                                                                      : Z_HUFFMAN_ONLY;
+    parts.push_back({{v.data(), v.size()}, strategy});
+  }
+  parts.push_back({{reinterpret_cast<const uint8_t *>(extensionData.data()), extensionData.size()},
+                   Z_HUFFMAN_ONLY});
+  return compressGzipParts(parts, kLevel, kMemLevel, out);
+}
+}  // namespace
 
 struct NgspStreamInfo {
   uint64_t compressedSize;
@@ -927,6 +986,20 @@ PackedGaussians deserializePackedGaussians(std::istream &in) {
   return result;
 }
 
+// The zstd search each core stream repays: as small as level 12 makes them, for less than half its
+// time. Scales, alphas and rotations hold no matches worth a search.
+ZstdTuning zstdTuning(SplatAttribute attr) {
+  switch (attr) {
+    case SplatAttribute::Positions: return {5, ZSTD_lazy, 4, 1};
+    case SplatAttribute::Colors:    return {5, ZSTD_lazy, 4, 2};
+    case SplatAttribute::Sh:        return {5, ZSTD_lazy, 5, 3};
+    case SplatAttribute::Alphas:
+    case SplatAttribute::Scales:
+    case SplatAttribute::Rotations: return {1};
+  }
+  return {};  // unreachable
+}
+
 // The non-empty core streams, in the order loaders expect (SH is empty at degree 0), stream after
 // stream, each cut into one span per entry of frameRows, holding that many points. An empty
 // frameRows keeps each stream whole.
@@ -1025,10 +1098,7 @@ bool savePacked(const PackedGaussians &packed, uint32_t version,
     }
 #endif
     // Legacy gzip path for versions 1–3.
-    std::stringstream ss;
-    serializePackedGaussians(packed, &ss);
-    const std::string data = ss.str();
-    return compressGzipped(reinterpret_cast<const uint8_t *>(data.data()), data.size(), out);
+    return compressLegacy(packed, out);
   }
 
   std::vector<ByteSpan> srcs = coreFrames(packed, frameRows);
@@ -1043,8 +1113,14 @@ bool savePacked(const PackedGaussians &packed, uint32_t version,
   srcs.insert(srcs.end(), extensions->frameData().begin(), extensions->frameData().end());
 #endif
 
+  std::vector<ZstdTuning> tunings;
+  for (auto attr : kAllSplatAttributes) {
+    if (!packedBuffer(packed, attr).empty()) {
+      tunings.insert(tunings.end(), framesPerStream, zstdTuning(attr));
+    }
+  }
   std::vector<std::vector<uint8_t>> compressed;
-  if (!compressAll(srcs, &compressed)) {
+  if (!compressAll(srcs, tunings, &compressed)) {
     return false;
   }
 
@@ -1096,7 +1172,11 @@ bool saveSpz(const GaussianCloud &g, const PackOptions &o, std::vector<uint8_t> 
   if (g.numPoints > 0 && packed.numPoints == 0) {
     return false;
   }
-  return savePacked(packed, o.version, {}, {}, out);
+  return saveSpzPacked(packed, out);
+}
+
+bool saveSpzPacked(const PackedGaussians &packed, std::vector<uint8_t> *out) {
+  return savePacked(packed, packed.version, {}, {}, out);
 }
 
 #ifdef SPZ_BUILD_EXTENSIONS

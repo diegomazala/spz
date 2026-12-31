@@ -31,34 +31,70 @@ SOFTWARE.
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <memory>
 #include <thread>
 
 namespace spz {
 namespace {
-constexpr int kCompressionLevel = 12;
-
-bool compressZstd(ByteSpan src, std::vector<uint8_t>* out) {
-  const size_t bound = ZSTD_compressBound(src.size);
-  out->resize(bound);
-  ZSTD_CCtx* cctx = ZSTD_createCCtx();
-  if (!cctx) return false;
-  size_t result = ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, kCompressionLevel);
-  if (!ZSTD_isError(result)) {
-    result = ZSTD_compress2(cctx, out->data(), bound, src.data, src.size);
+// One worker's zstd context and output buffer, reused from frame to frame.
+class Compressor {
+public:
+  bool compress(ByteSpan src, const ZstdTuning& tuning, std::vector<uint8_t>* out) {
+    if (!cctx_) return false;
+    const size_t bound = ZSTD_compressBound(src.size);
+    if (bound > capacity_) {
+      buffer_.reset();  // before the new one is allocated
+      buffer_.reset(new uint8_t[bound]);
+      capacity_ = bound;
+    }
+    ZSTD_CCtx_reset(cctx_.get(), ZSTD_reset_session_and_parameters);
+    if (!set(ZSTD_c_compressionLevel, tuning.level) || !set(ZSTD_c_strategy, tuning.strategy) ||
+        !set(ZSTD_c_minMatch, tuning.minMatch) || !set(ZSTD_c_searchLog, tuning.searchLog)) {
+      return false;
+    }
+    const size_t size = ZSTD_compress2(cctx_.get(), buffer_.get(), capacity_, src.data, src.size);
+    if (ZSTD_isError(size)) return false;
+    out->assign(buffer_.get(), buffer_.get() + size);
+    return true;
   }
-  ZSTD_freeCCtx(cctx);
-  if (ZSTD_isError(result)) return false;
-  out->resize(result);
-  return true;
-}
 
-// Runs task(0) ... task(count - 1), spread over at most one thread per core.
-template <typename Task>
+private:
+  bool set(ZSTD_cParameter parameter, int value) {
+    return !ZSTD_isError(ZSTD_CCtx_setParameter(cctx_.get(), parameter, value));
+  }
+
+  struct Free {
+    void operator()(ZSTD_CCtx* cctx) const { ZSTD_freeCCtx(cctx); }
+  };
+  std::unique_ptr<ZSTD_CCtx, Free> cctx_{ZSTD_createCCtx()};
+  std::unique_ptr<uint8_t[]> buffer_;
+  size_t capacity_ = 0;
+};
+
+class Decompressor {
+public:
+  bool decompress(const DecompressTask& t) {
+    if (!dctx_) return false;
+    const size_t size = ZSTD_decompressDCtx(dctx_.get(), t.dst, t.dstSize, t.src, t.srcSize);
+    return !ZSTD_isError(size) && size == t.dstSize;
+  }
+
+private:
+  struct Free {
+    void operator()(ZSTD_DCtx* dctx) const { ZSTD_freeDCtx(dctx); }
+  };
+  std::unique_ptr<ZSTD_DCtx, Free> dctx_{ZSTD_createDCtx()};
+};
+
+// Runs task(state, 0) ... task(state, count - 1), spread over at most one thread per core, each
+// with its own State.
+template <typename State, typename Task>
 void runParallel(size_t count, const Task& task) {
 #if defined(__EMSCRIPTEN__)
   // TODO: Add support for parallel execution on WASM.
+  State state;
   for (size_t i = 0; i < count; i++) {
-    task(i);
+    task(state, i);
   }
 #else
   const size_t workers =
@@ -68,8 +104,9 @@ void runParallel(size_t count, const Task& task) {
   futures.reserve(workers);
   for (size_t w = 0; w < workers; w++) {
     futures.push_back(std::async(std::launch::async, [&next, count, &task]() {
+      State state;
       for (size_t i = next++; i < count; i = next++) {
-        task(i);
+        task(state, i);
       }
     }));
   }
@@ -80,11 +117,13 @@ void runParallel(size_t count, const Task& task) {
 }
 }  // namespace
 
-bool compressAll(const std::vector<ByteSpan>& srcs, std::vector<std::vector<uint8_t>>* compressed) {
+bool compressAll(const std::vector<ByteSpan>& srcs, const std::vector<ZstdTuning>& tunings,
+                 std::vector<std::vector<uint8_t>>* compressed) {
   compressed->assign(srcs.size(), {});
   std::vector<uint8_t> succeeded(srcs.size(), 0);
-  runParallel(srcs.size(), [&srcs, compressed, &succeeded](size_t i) {
-    succeeded[i] = compressZstd(srcs[i], &(*compressed)[i]);
+  runParallel<Compressor>(srcs.size(), [&](Compressor& compressor, size_t i) {
+    const ZstdTuning tuning = i < tunings.size() ? tunings[i] : ZstdTuning{};
+    succeeded[i] = compressor.compress(srcs[i], tuning, &(*compressed)[i]);
   });
   if (std::find(succeeded.begin(), succeeded.end(), 0) != succeeded.end()) {
     SpzLog("[SPZ ERROR] compressAll: ZSTD compression failed");
@@ -95,10 +134,8 @@ bool compressAll(const std::vector<ByteSpan>& srcs, std::vector<std::vector<uint
 
 std::vector<uint8_t> decompressAll(const std::vector<DecompressTask>& tasks) {
   std::vector<uint8_t> succeeded(tasks.size(), 0);
-  runParallel(tasks.size(), [&tasks, &succeeded](size_t i) {
-    const DecompressTask& t = tasks[i];
-    const size_t ret = ZSTD_decompress(t.dst, t.dstSize, t.src, t.srcSize);
-    succeeded[i] = !ZSTD_isError(ret) && ret == t.dstSize;
+  runParallel<Decompressor>(tasks.size(), [&tasks, &succeeded](Decompressor& decompressor, size_t i) {
+    succeeded[i] = decompressor.decompress(tasks[i]);
   });
   return succeeded;
 }

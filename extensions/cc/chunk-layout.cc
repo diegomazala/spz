@@ -106,14 +106,39 @@ void split(const uint8_t* positions, uint32_t* begin, uint32_t* end, size_t chun
   split(positions, middle, end, chunkPoints, depth + 1);
 }
 
+// Runs work(first, last) over [0, count) cut into at most one range per core, each on its own
+// thread.
+template <typename Work>
+void overRanges(size_t count, const Work& work) {
+#if !defined(__EMSCRIPTEN__)  // no threads on WASM, as in zstd-batch.cc
+  const size_t threads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), count);
+  std::vector<std::future<void>> pending;
+  for (size_t t = 1; t < threads; t++) {
+    pending.push_back(std::async(std::launch::async, [&work, first = count * t / threads,
+                                                      last = count * (t + 1) / threads] {
+      work(first, last);
+    }));
+  }
+  work(0, threads == 0 ? 0 : count / threads);
+  for (auto& task : pending) {
+    task.get();
+  }
+#else
+  work(0, count);
+#endif
+}
+
 // Replaces buffer's rows with rows order[0], order[1], ...
 void reorderRows(std::vector<uint8_t>* buffer, const std::vector<uint32_t>& order) {
   if (buffer->empty()) return;
   const size_t stride = buffer->size() / order.size();
   std::vector<uint8_t> reordered(buffer->size());
-  for (size_t i = 0; i < order.size(); i++) {
-    std::memcpy(reordered.data() + i * stride, buffer->data() + size_t{order[i]} * stride, stride);
-  }
+  overRanges(order.size(), [&](size_t first, size_t last) {
+    for (size_t i = first; i < last; i++) {
+      std::memcpy(reordered.data() + i * stride, buffer->data() + size_t{order[i]} * stride,
+                  stride);
+    }
+  });
   buffer->swap(reordered);
 }
 
@@ -182,26 +207,11 @@ bool orderInChunks(PackedGaussians* packed, std::vector<uint32_t> order,
     starts[c + 1] = starts[c] + chunkCounts[c];
   }
   const uint8_t* positions = packed->positions.data();
-  const auto sortChunks = [&starts, positions](size_t first, size_t last) {
+  overRanges(chunkCounts.size(), [&starts, positions](size_t first, size_t last) {
     for (size_t c = first; c < last; c++) {
       sortInZOrder(positions, starts[c], starts[c + 1]);
     }
-  };
-#if !defined(__EMSCRIPTEN__)  // no threads on WASM, as in zstd-batch.cc
-  const size_t threads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()),
-                                          chunkCounts.size());
-  std::vector<std::future<void>> pending;
-  for (size_t t = 1; t < threads; t++) {
-    pending.push_back(std::async(std::launch::async, sortChunks, chunkCounts.size() * t / threads,
-                                 chunkCounts.size() * (t + 1) / threads));
-  }
-  sortChunks(0, chunkCounts.size() / threads);
-  for (auto& task : pending) {
-    task.get();
-  }
-#else
-  sortChunks(0, chunkCounts.size());
-#endif
+  });
 
   for (auto attr : kAllSplatAttributes) {
     reorderRows(&packedBuffer(*packed, attr), order);

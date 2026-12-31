@@ -180,6 +180,16 @@ PackedGaussians loadSpzPacked(const std::vector<uint8_t> &data);
 // As above, decoding the custom attributes options selects.
 PackedGaussians loadSpzPacked(const uint8_t *data, size_t size, const UnpackOptions &options);
 
+// Quantizes a cloud, as saveSpz does before it compresses. Returns an empty cloud (after logging) if
+// the options or the cloud's buffers are invalid.
+PackedGaussians packGaussians(const GaussianCloud &gaussians, const PackOptions &options);
+
+// Dequantizes a packed cloud, as loadSpz does after it decompresses.
+GaussianCloud unpackGaussians(const PackedGaussians &packed, const UnpackOptions &options);
+
+// Compresses a packed cloud into a file of its own version, without repacking it.
+bool saveSpzPacked(const PackedGaussians &packed, std::vector<uint8_t> *output);
+
 // Saves Gaussian splat in packed format to a file
 bool saveSpz(
   const GaussianCloud &gaussians, const PackOptions &options, const std::string &filename);

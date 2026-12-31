@@ -41,6 +41,15 @@ struct ByteSpan {
   size_t size;
 };
 
+// How hard zstd searches one stream; a zero field keeps the level's own value. The strategy is a
+// ZSTD_strategy.
+struct ZstdTuning {
+  int level = 12;
+  int strategy = 0;
+  int minMatch = 0;
+  int searchLog = 0;
+};
+
 // Decompresses src into exactly dstSize bytes at dst.
 struct DecompressTask {
   const uint8_t* src;
@@ -49,9 +58,11 @@ struct DecompressTask {
   size_t dstSize;
 };
 
-// Compresses each span into its own zstd frame, in parallel; compressed[i] holds srcs[i]. Returns
-// false (after logging) if any compression fails. Precondition: no span is empty.
-bool compressAll(const std::vector<ByteSpan>& srcs, std::vector<std::vector<uint8_t>>* compressed);
+// Compresses each span into its own zstd frame, in parallel; compressed[i] holds srcs[i], packed
+// with tunings[i], or with the default past the end of tunings. Returns false (after logging) if
+// any compression fails. Precondition: no span is empty.
+bool compressAll(const std::vector<ByteSpan>& srcs, const std::vector<ZstdTuning>& tunings,
+                 std::vector<std::vector<uint8_t>>* compressed);
 
 // Decompresses every task in parallel. Returns one flag per task, nonzero when the task produced
 // exactly its dstSize bytes.
